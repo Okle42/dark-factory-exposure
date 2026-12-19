@@ -49,6 +49,12 @@ class Probe:
             max_connections=60, max_keepalive_connections=60))
         self.worst: dict = {}
         self.over: list = []
+        self.log: list = []            # (path, token, body, key, status, text) of POSTs
+
+    def keyed(self, path, token, body, key):
+        r = self.c.post(path, json=body, headers={"Authorization": f"Bearer {token}",
+                                                  "Idempotency-Key": key})
+        return r.status_code, r.text
 
     def req(self, label, method, path, token=None, json=None, params=None, limit=1.0):
         h = {"Authorization": f"Bearer {token}"} if token else {}
@@ -57,6 +63,8 @@ class Probe:
         t = time.monotonic()
         r = self.c.request(method, path, json=json, params=params, headers=h)
         dt = time.monotonic() - t
+        if "Idempotency-Key" in h:
+            self.log.append((path, token, json, h["Idempotency-Key"], r.status_code, r.text))
         self.worst[label] = max(self.worst.get(label, 0), dt)
         if dt > limit:
             self.over.append((label, round(dt, 3)))
@@ -115,7 +123,60 @@ def sets_part(p: Probe, k: int) -> None:
         print(f"  K={k} slots={slots}: {dt:.3f}s, {len(up)} upgrades")
 
 
-def past_part(p: Probe) -> None:
+def pages(p, **params):
+    out, after = [], None
+    while True:
+        r = p.must(p.req("exposures (snapshot)", "GET", "/exposures", OPS, params={
+            "limit": 500, **params, **({"after": after} if after else {})})[0], 200).json()
+        out += r["exposures"]
+        if not r["has_more"]:
+            return out
+        last = r["exposures"][-1]
+        after = f"{last['deployment_id']}/{last['advisory_id']}"
+
+
+def snapshot(p, D) -> dict:
+    """Reads compared before export and after re-import: current and as_of."""
+    snap = {"exposures": pages(p), "summary": p.c.get("/summary", headers={
+        "Authorization": f"Bearer {OPS}"}).text}
+    for day in sorted({0, D // 4, D // 2, 3 * D // 4, D - 1}):
+        snap[f"exposures@{day}"] = pages(p, as_of=day)
+    for day in range(D):
+        snap[f"summary@{day}"] = p.c.get("/summary", params={"as_of": day}, headers={
+            "Authorization": f"Bearer {OPS}"}).text
+    for d in range(0, 300, 15):
+        for day in (None, 0, D // 2, D - 1):
+            snap[f"dep{d}@{day}"] = p.c.get(f"/deployments/dep{d:03d}", params={} if day is None
+                                            else {"as_of": day},
+                                            headers={"Authorization": f"Bearer {OPS}"}).text
+    return snap
+
+
+class Memory:
+    """Peak container memory from `docker stats`, polled in the background."""
+    def __init__(self, container):
+        import threading
+        self.container, self.peak, self.stop = container, 0.0, False
+        self.t = threading.Thread(target=self.run, daemon=True)
+        if container:
+            self.t.start()
+
+    def run(self):
+        import subprocess
+        units = {"B": 1, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30}
+        while not self.stop:
+            out = subprocess.run(["docker", "stats", "--no-stream", "--format",
+                                  "{{.MemUsage}}", self.container], capture_output=True,
+                                 text=True).stdout.split("/")[0].strip()
+            for u, f in sorted(units.items(), key=lambda x: -len(x[0])):
+                if out.endswith(u):
+                    self.peak = max(self.peak, float(out[:-len(u)]) * f)
+                    break
+            time.sleep(1)
+
+
+def past_part(p: Probe, container=None, D=180) -> None:
+    mem = Memory(container)
     rnd = random.Random(180)
     t0 = time.monotonic()
     p.must(p.req("reset", "POST", "/_test/reset", json=fleet(), limit=10)[0], 204)
@@ -142,8 +203,8 @@ def past_part(p: Probe) -> None:
             "day": 0, "packages": [{"ecosystem": eco, "package": name(i), "version": v(r)}
                                    for i, r in running[d].items()]})[0], 200)
     advisories = 0
-    for day in range(180):
-        for _ in range(16 if day < 179 else 0):
+    for day in range(D):
+        for _ in range(16 if day < D - 1 else 0):
             if released < 3000:
                 release(rnd.randrange(100), day)
         for _ in range(4 if advisories < 600 else 0):
@@ -169,10 +230,10 @@ def past_part(p: Probe) -> None:
                 "windows": sorted(rnd.sample(ALLWEEK, 3))})[0], 200)
         p.must(p.req("plan", "POST", "/plans", OPS, json={"day": day, "slots": 50})[0], 201)
     s = p.must(p.req("summary", "GET", "/summary", OPS)[0], 200).json()
-    print(f"built 180 days in {time.monotonic() - t0:.0f}s: {released} releases, "
+    print(f"built {D} days in {time.monotonic() - t0:.0f}s: {released} releases, "
           f"{advisories} advisories, open now {s['open_exposures']}")
     largest = 0
-    for day in (0, 30, 60, 90, 120, 150, 178, 179):
+    for day in sorted({0, D // 6, D // 3, D // 2, 2 * D // 3, 5 * D // 6, D - 2, D - 1}):
         n, after = 0, None
         while True:
             params = {"limit": 500, "as_of": day, **({"after": after} if after else {})}
@@ -190,7 +251,7 @@ def past_part(p: Probe) -> None:
     print(f"largest past listing {largest} exposures")
 
     def one(_):
-        day = rnd.randrange(180)
+        day = rnd.randrange(D)
         kind = rnd.randrange(3)
         if kind == 0:
             return p.req("in flight exposures as_of", "GET", "/exposures", OPS,
@@ -207,6 +268,7 @@ def past_part(p: Probe) -> None:
             codes = list(pool.map(one, range(50)))
         if set(codes) != {200}:
             raise SystemExit(f"in-flight as_of reads answered {sorted(set(codes))}")
+    before = snapshot(p, D)
     r, dt = p.req("export", "GET", "/_test/export", limit=10)
     doc = p.must(r, 200).content
     print(f"export {len(doc) / 1e6:.1f} MB in {dt:.3f}s")
@@ -223,8 +285,23 @@ def past_part(p: Probe) -> None:
     if r.status_code != 204:
         p.over.append(("import of its own export", r.status_code, r.text[:120]))
         return
-    p.must(p.req("summary as_of after import", "GET", "/summary", OPS,
-                 params={"as_of": 90})[0], 200)
+    after = snapshot(p, D)
+    differ = [k for k in before if before[k] != after.get(k)]
+    print(f"reads compared after re-import: {len(before)}, differ: {len(differ)}")
+    if differ:
+        p.over.append(("reads differ after re-import", differ[:5]))
+    rng = random.Random(7)
+    sample = [p.log[0], p.log[-1], *rng.sample(p.log, min(400, len(p.log)))]
+    bad = [(path, key) for path, token, body, key, status, text in sample
+           if p.keyed(path, token, body, key) != (status, text)]
+    print(f"replayed {len(sample)} recorded responses after re-import, differ: {len(bad)}")
+    if bad:
+        p.over.append(("replayed responses differ", bad[:3]))
+    mem.stop = True
+    if container:
+        print(f"peak container memory {mem.peak / 2**30:.2f} GiB")
+        if mem.peak > 3 * 2**30:
+            p.over.append(("memory over 3 GiB", round(mem.peak / 2**30, 2)))
 
 
 def main() -> int:
@@ -232,13 +309,15 @@ def main() -> int:
     ap.add_argument("--url", required=True)
     ap.add_argument("--part", choices=("sets", "past"), required=True)
     ap.add_argument("--k", type=int, nargs="*", default=[2, 4, 6, 8, 10])
+    ap.add_argument("--days", type=int, default=180, help="past: days of history (limit 180)")
+    ap.add_argument("--container", help="docker container to watch for peak memory (past)")
     a = ap.parse_args()
     p = Probe(a.url)
     if a.part == "sets":
         for k in a.k:
             sets_part(p, k)
     else:
-        past_part(p)
+        past_part(p, a.container, a.days)
     for label, worst in sorted(p.worst.items()):
         print(f"worst {label}: {worst:.3f}s")
     print("OVER LIMIT:", p.over[:20] if p.over else "none")
