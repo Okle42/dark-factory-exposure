@@ -10,7 +10,7 @@ upgrade is passed over. Otherwise the upgrade added moves the package to the old
 version that rule 3 allows: slots counted as in stage 2 ("Plans") stay within `slots`, and
 after all of the deployment's upgrades in the plan, every requirement of or on an upgraded
 package holds (a requirement on a package the deployment does not run never holds). When a
-walk adds an upgrade, the list is walked again; when it adds nothing, the first exposure on
+walk adds an upgrade, the list is walked again from its top; when it adds nothing, the first exposure on
 the list that a rule-3 set of upgrades of its deployment would close gets such a set with
 the fewest upgrades, and the walks start again. It stops when there is none.
 
@@ -24,7 +24,7 @@ each naming the release as it was released.
 
 Cost. Re-walks are exact but incremental: an exposure a walk passed over can only become
 addable once its deployment moves a package its own is tied to by a requirement, so only
-those exposures are looked at again (see `changed`). The set search is a branch-and-bound depth-first search
+those exposures are looked at again (see `changed`), lowest position first. The set search is a branch-and-bound depth-first search
 that returns the same set as the iterative deepening above; a branch dies as soon as a
 requirement between two packages that can no longer move is broken. Searches that found no
 set are remembered until the deployment's part of the plan changes. Every requirement the
@@ -278,11 +278,12 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
             for dep, _ in reqs:
                 wanted_by.setdefault(dep, set()).add(package)
     done: set = set()                          # (deployment, package) upgraded
-    later: set = set(range(len(ranked)))       # positions to look at in the next walk
+    pending = list(range(len(ranked)))         # heap of positions a walk must look at
+    queued = set(pending)
     touch: dict[str, int] = {}                 # deployment -> changes that may enable a set
     no_set: dict = {}                          # (deployment, package, closing) -> touch
 
-    def changed(deployment_id: str, package: str, key, now: list, cursor: int):
+    def changed(deployment_id: str, package: str, key) -> None:
         """Mark what moving `package` to `key` on `deployment_id` may have made addable.
         A passed-over exposure of that deployment can only become addable when its package
         is tied to the moved one by a requirement: one the moved package had or now has, or
@@ -297,34 +298,24 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
             if (deployment_id, other) in done:
                 continue
             for i in by_pair.get((deployment_id, other), ()):
-                if i > cursor:
-                    heapq.heappush(now, i)
-                else:
-                    later.add(i)
+                if i not in queued:
+                    queued.add(i)
+                    heapq.heappush(pending, i)
 
     while True:
-        added = True
-        while added:                           # walks
-            added = False
-            now = sorted(later)
-            later.clear()
-            seen: set = set()
-            while now:
-                i = heapq.heappop(now)
-                if i in seen:
-                    continue
-                seen.add(i)
-                _, deployment_id, _, package, closing = ranked[i]
-                if (deployment_id, package) in done:
-                    continue
-                found = build.single(deployment_id, package, closing)
-                if found is None:
-                    continue
-                key, version = found
-                build.add(deployment_id, package, key, version)
-                done.add((deployment_id, package))
-                added = True
-                changed(deployment_id, package, key, now, i)
+        while pending:                         # walks: the first addable exposure, again
+            i = heapq.heappop(pending)
+            queued.discard(i)
+            _, deployment_id, _, package, closing = ranked[i]
+            if (deployment_id, package) in done:
+                continue
+            found = build.single(deployment_id, package, closing)
+            if found is None:
+                continue
+            key, version = found
+            build.add(deployment_id, package, key, version)
+            done.add((deployment_id, package))
+            changed(deployment_id, package, key)
         for _, deployment_id, _, package, closing in ranked:   # set step
             if (deployment_id, package) in done:
                 continue
@@ -338,7 +329,7 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
             for p, key, version in found:
                 build.add(deployment_id, p, key, version)
                 done.add((deployment_id, p))
-                changed(deployment_id, p, key, [], len(ranked))
+                changed(deployment_id, p, key)
             break
         else:
             return
