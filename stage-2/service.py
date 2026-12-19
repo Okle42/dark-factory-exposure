@@ -188,7 +188,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 self.runners.setdefault(package, set()).add(deployment_id)
             self.exposures.setdefault(deployment_id, {})
         self.order: list | None = None             # sorted (dep, adv) of open exposures
-        self.closer_cache: dict = {}              # planner: (adv, running, counts) -> closers
+        self.coverage_cache: dict = {}            # planner: package -> (stamp, table)
 
     # -- document form (export, snapshot) --
     def to_doc(self) -> dict:

@@ -1,67 +1,158 @@
 """Which upgrades go on a day's plan (spec §10, §1 rules 3 and 4, stage 2 "Plans").
 
-The stage-2 starting policy: list each open exposure on a deployment in today's windows and
-not frozen today, which some released, unyanked version newer than the running one would
-close. Rank by weight on the plan's day, highest first; ties by deployment id, then advisory
-id. Walk the whole list: when the plan has no upgrade yet for that deployment and package,
-add one to the oldest such version that closes the exposure and keeps the plan within
-`slots` slots, naming the release as it was released; when none fits, pass it over.
+Candidates are the (deployment, package) pairs of deployments in today's windows and not
+frozen today that have an open exposure some released, unyanked, newer version closes. For
+each candidate and each such version, its *value* is today's weight of the open exposures the
+version closes minus the weight of known advisories it would newly expose the deployment to.
 
 Slots: every `plain` upgrade takes one; the upgrades of one package of another ecosystem to
-the same version take one together.
+the same version take one together. Each slot is spent, greedily, on the option of most total
+value still open:
+  - a `plain` candidate's best version (one deployment), or
+  - one version of a shared package, taken by every still-unplanned candidate of that package
+    to which it is worth something (the newest version wins a tie).
+Then every remaining candidate of a shared package rides free on the best version already
+paid for that closes something for it, and while slots remain every other candidate takes its
+own best version. A plan is therefore short of `slots` only when every candidate is on it
+(rule 4). Every target closes an open exposure and is named as it was released.
 """
 from __future__ import annotations
+
+import heapq
 
 from rules import inside, parse
 
 
-def closers(state, deployment_id: str, advisory_id: str) -> list[tuple]:
-    """(key, version as released) of the released, unyanked versions newer than the running
-    one that lie outside every range of the advisory, oldest first."""
-    package, running, _ = state.exposures[deployment_id][advisory_id]
-    ecosystem = package.split("/", 1)[0]
-    at = parse(ecosystem, running)
+def coverage(state, package: str) -> list[tuple]:
+    """(key, version as released, advisories containing it) for each unyanked release of
+    `package`, oldest first; cached until the package gets a release, an advisory or a yank."""
     versions = state.sorted_releases.get(package, [])
+    advisories = state.by_package.get(package, [])
     yanked = state.yanked.get(package, ())
-    stamp = (advisory_id, at, len(versions), len(yanked))
-    found = state.closer_cache.get(stamp)
-    if found is None:
-        ranges = state.ranges[advisory_id]
-        found = [(key, v) for key, v in versions
-                 if at < key and key not in yanked and not inside(key, ranges)]
-        if len(state.closer_cache) > 500_000:
-            state.closer_cache.clear()
-        state.closer_cache[stamp] = found
+    stamp = (len(versions), len(advisories), len(yanked))
+    cached = state.coverage_cache.get(package)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    table = [(key, v, frozenset(a for a in advisories if inside(key, state.ranges[a])))
+             for key, v in versions if key not in yanked]
+    state.coverage_cache[package] = (stamp, table)
+    return table
+
+
+def new_weight(state, deployment_id: str, advisory_id: str) -> int:
+    """The weight a newly opened exposure would have (never overdue on its first day)."""
+    adv = state.advisories[advisory_id]
+    return state.deployments[deployment_id]["criticality"] * adv["severity"] * \
+        (10 if adv["exploited_day"] is not None else 1)
+
+
+def candidates(state, day: int) -> dict:
+    """{(deployment, package): {version key: (value, version as released)}}."""
+    out = {}
+    for deployment_id, held in state.exposures.items():
+        row = state.deployments[deployment_id]
+        if not held or day % 7 not in row["windows"] or state.frozen(deployment_id, day):
+            continue
+        by_package: dict[str, dict] = {}
+        for advisory_id, (package, _, _) in held.items():
+            by_package.setdefault(package, {})[advisory_id] = \
+                state.weight(deployment_id, advisory_id, day)
+        for package, weights in by_package.items():
+            at = parse(package.split("/", 1)[0], row["packages"][package])
+            open_ids = set(weights)
+            options = {}
+            for key, version, containing in coverage(state, package):
+                if not at < key:
+                    continue
+                closed = open_ids - containing
+                if closed:
+                    options[key] = (sum(weights[a] for a in closed) -
+                                    sum(new_weight(state, deployment_id, a)
+                                        for a in containing - open_ids), version)
+            if options:
+                out[(deployment_id, package)] = options
+    return out
+
+
+def best(options: dict) -> tuple:
+    """(value, key, version) of the most valuable option, the newest on a tie."""
+    found = None
+    for key, (value, version) in options.items():
+        if found is None or value > found[0] or (value == found[0] and found[1] < key):
+            found = (value, key, version)
     return found
 
 
 def plan(state, day: int, slots: int) -> list[dict]:
     """The upgrades of the plan for `day` with `slots` (see the module docstring)."""
-    ranked = []
-    for deployment_id, held in state.exposures.items():
-        if not held or day % 7 not in state.deployments[deployment_id]["windows"] or \
-                state.frozen(deployment_id, day):
+    values = candidates(state, day)
+    members: dict[str, list] = {}
+    for deployment_id, package in values:
+        members.setdefault(package, []).append(deployment_id)
+    assigned: dict[tuple, str] = {}            # (deployment, package) -> version
+    paid: dict[str, set] = {}                  # shared package -> version keys paid for
+
+    def worth(package: str, key) -> int:
+        total = 0
+        for deployment_id in members[package]:
+            if (deployment_id, package) not in assigned:
+                got = values[(deployment_id, package)].get(key)
+                if got is not None and got[0] > 0:
+                    total += got[0]
+        return total
+
+    # heap rows: (-value, kind, tie, package, key, version); kind 0 plain, 1 shared
+    heap = []
+    for (deployment_id, package), options in values.items():
+        if package.startswith("plain/"):
+            value, key, version = best(options)
+            heap.append((-value, 0, deployment_id, package, key, version))
+    for package, deployments in members.items():
+        if package.startswith("plain/"):
             continue
-        for advisory_id in held:
-            options = closers(state, deployment_id, advisory_id)
-            if options:
-                ranked.append((-state.weight(deployment_id, advisory_id, day), deployment_id,
-                               advisory_id, held[advisory_id][0], options))
-    ranked.sort(key=lambda row: row[:3])
-    upgrades, done, shared, used = [], set(), set(), 0
-    for _, deployment_id, _, package, options in ranked:
-        if (deployment_id, package) in done:
+        offered = {}
+        for deployment_id in deployments:
+            for key, (_, version) in values[(deployment_id, package)].items():
+                offered[key] = version
+        for rank, key in enumerate(sorted(offered)):
+            heap.append((-worth(package, key), 1, -rank, package, key, offered[key]))
+    heapq.heapify(heap)
+
+    used = 0
+    while heap and used < slots:
+        negative, kind, tie, package, key, version = heapq.heappop(heap)
+        if kind == 0:
+            assigned[(tie, package)] = version
+            used += 1
             continue
-        plain = package.startswith("plain/")
-        for key, version in options:
-            cost = 1 if plain or (package, key) not in shared else 0
-            if used + cost <= slots:
-                used += cost
-                if not plain:
-                    shared.add((package, key))
-                done.add((deployment_id, package))
-                ecosystem, name = package.split("/", 1)
-                upgrades.append({"deployment_id": deployment_id, "ecosystem": ecosystem,
-                                 "package": name, "version": version})
-                break
-    return upgrades
+        now = worth(package, key)
+        if now <= 0:
+            continue
+        if now != -negative:                    # members were taken since it was valued
+            heapq.heappush(heap, (-now, 1, tie, package, key, version))
+            continue
+        paid.setdefault(package, set()).add(key)
+        used += 1
+        for deployment_id in members[package]:
+            got = values[(deployment_id, package)].get(key)
+            if (deployment_id, package) not in assigned and got is not None and got[0] > 0:
+                assigned[(deployment_id, package)] = version
+
+    rest = sorted((-best(options)[0], deployment_id, package)
+                  for (deployment_id, package), options in values.items()
+                  if (deployment_id, package) not in assigned)
+    for _, deployment_id, package in rest:
+        options = values[(deployment_id, package)]
+        shared = not package.startswith("plain/")
+        free = [(options[k][0], k) for k in paid.get(package, ()) if k in options] \
+            if shared else []
+        if free:
+            assigned[(deployment_id, package)] = options[max(free)[1]][1]
+        elif used < slots:
+            _, key, version = best(options)
+            used += 1
+            if shared:
+                paid.setdefault(package, set()).add(key)
+            assigned[(deployment_id, package)] = version
+    return [{"deployment_id": d, "ecosystem": p.split("/", 1)[0], "package": p.split("/", 1)[1],
+             "version": v} for (d, p), v in sorted(assigned.items())]
