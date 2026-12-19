@@ -209,11 +209,63 @@ def check_width(browser, url, width, shots, api, fails):
         fail("refresh: filter not kept")
     check_loaded("after refresh (wren)", "wren")
     shot("5-after-refresh")
+    transient_checks(ctx, page, fail)
     if foreign:
         fail(f"requests to other hosts: {foreign[:5]}")
     if errors:
         fail(f"page errors: {errors[:3]}")
     ctx.close()
+
+
+RECORD = """(token) => {
+  const vis = (el) => { if (!el) return false; const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el); return r.width > 0 && r.height > 0 &&
+    st.visibility !== 'hidden' && st.display !== 'none'; };
+  const input = document.querySelector("[data-testid='dashboard-token']");
+  input.value = token; input.dispatchEvent(new Event('input', {bubbles: true}));
+  window.__log = [];
+  const sample = () => window.__log.push([
+    vis(document.querySelector("[data-testid='dashboard-error']")),
+    Array.from(document.querySelectorAll("[data-testid^='summary-'],[data-testid^='exposure-']"))
+      .some(vis)]);
+  document.querySelector("[data-testid='dashboard-open']").click();
+  sample();                                   // right after the click, same task
+  clearInterval(window.__timer);
+  window.__timer = setInterval(sample, 5);
+}"""
+
+
+def transient_checks(ctx, page, fail):
+    """WI-6a: with 600 ms of added network latency, record every 5 ms from the click on
+    whether dashboard-error and any summary/exposure element are visible."""
+    cdp = ctx.new_cdp_session(page)
+    cdp.send("Network.enable")
+    cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": 600,
+                                                  "downloadThroughput": -1,
+                                                  "uploadThroughput": -1})
+    try:
+        page.goto("/dashboard")
+        page.fill(tid("dashboard-token"), "not-a-token")
+        page.click(tid("dashboard-open"))
+        page.locator(tid("dashboard-error")).wait_for(state="visible", timeout=10000)
+        page.evaluate(RECORD, OPS)              # error showing, now open with the ops token
+        page.locator(tid("summary-day")).wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(300)
+        log = page.evaluate("window.__log")
+        if any(err for err, _ in log):
+            fail(f"error -> ops Open: dashboard-error visible in "
+                 f"{sum(e for e, _ in log)} of {len(log)} samples during the load")
+        page.evaluate(RECORD, FEED)             # loaded, now open with a bad token
+        page.locator(tid("dashboard-error")).wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(300)
+        log = page.evaluate("window.__log")
+        if any(err and fleet for err, fleet in log):
+            fail("loaded -> bad-token Open: fleet data visible together with the error")
+        page.evaluate("clearInterval(window.__timer)")
+    finally:
+        cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": 0,
+                                                      "downloadThroughput": -1,
+                                                      "uploadThroughput": -1})
 
 
 def main() -> int:
