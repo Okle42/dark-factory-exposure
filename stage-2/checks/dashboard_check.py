@@ -125,6 +125,7 @@ def check_width(browser, url, width, shots, api, fails):
     shot("1-before-open")
 
     for bad, label in ((FEED, "feed"), (T1, "team"), ("nope", "unknown")):
+        page.goto("/dashboard")            # fresh page: no error left over from the last try
         page.fill(tid("dashboard-token"), bad)
         page.click(tid("dashboard-open"))
         try:
@@ -133,10 +134,14 @@ def check_width(browser, url, width, shots, api, fails):
                 fail(f"error ({label} token): no message")
         except Exception:  # noqa: BLE001
             fail(f"error ({label} token): dashboard-error not visible")
+        page.wait_for_timeout(1500)        # let every read of this attempt settle
+        if not visible(page, "dashboard-error"):
+            fail(f"error ({label} token): error gone after reads settled")
         nothing_of_fleet(f"error ({label} token)")
         no_hscroll(f"error {label}")
         shot(f"2-error-{label}")
 
+    # error then success on one page: the error must go away and the fleet appear
     page.fill(tid("dashboard-token"), OPS)
     page.click(tid("dashboard-open"))
     page.locator(tid("summary-day")).wait_for(state="visible", timeout=5000)
