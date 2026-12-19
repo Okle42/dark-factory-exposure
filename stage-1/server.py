@@ -1,7 +1,6 @@
 """HTTP front of the Exposure service: binds PORT and hands each request to `Service`."""
 from __future__ import annotations
 
-import json
 import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,8 +29,8 @@ def make_handler(service: Service):
             except ValueError:
                 size = -1
             if size < 0 or size > MAX_BODY:
-                self._send(422, {"error": {"code": "validation_failed",
-                                           "message": "bad Content-Length"}})
+                self._send(422, b'{"error":{"code":"validation_failed",'
+                            b'"message":"bad Content-Length"}}')
                 self.close_connection = True
                 return
             raw = self.rfile.read(size) if size else b""
@@ -40,11 +39,11 @@ def make_handler(service: Service):
                 status, payload = service.handle(self.command, path, query, self.headers, raw)
             except Exception as exc:  # pylint: disable=broad-exception-caught
                 print(f"internal error on {self.command} {path}: {exc!r}", file=sys.stderr)
-                status, payload = 500, {"error": {"code": "internal", "message": "internal"}}
+                status, payload = 500, b'{"error":{"code":"internal","message":"internal"}}'
             self._send(status, payload)
 
-        def _send(self, status: int, payload) -> None:
-            body = b"" if payload is None else json.dumps(payload).encode()
+        def _send(self, status: int, payload: bytes | None) -> None:
+            body = payload or b""
             self.send_response(status)
             if payload is not None:
                 self.send_header("Content-Type", "application/json")
