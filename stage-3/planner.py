@@ -57,6 +57,7 @@ class Day:  # pylint: disable=too-many-instance-attributes
         self.used = 0
         self.work = 0
         self.groups: set = set()               # (package, key) of shared slots taken
+        self.group_keys: dict[str, set] = {}   # package -> keys of its shared slots
         self.moved: dict[str, dict] = {}       # deployment -> {package: key}
         self.upgrades: list[dict] = []
         self.running: dict[str, dict] = {}     # deployment -> {package: key}
@@ -132,6 +133,7 @@ class Day:  # pylint: disable=too-many-instance-attributes
             self.used += 1
         elif (package, key) not in self.groups:
             self.groups.add((package, key))
+            self.group_keys.setdefault(package, set()).add(key)
             self.used += 1
         self.moved.setdefault(deployment_id, {})[package] = key
         ecosystem, name = package.split("/", 1)
@@ -173,6 +175,11 @@ class Day:  # pylint: disable=too-many-instance-attributes
     def fewest(self, deployment_id: str, package: str, closing: list):
         """The fewest-upgrade rule-3 set moving `package` to one of `closing` (T4), as
         [(package, key, version)], or None."""
+        if self.used >= self.slots:            # only shared slots already taken are free
+            taken = self.group_keys.get(package)
+            if package.startswith("plain/") or not taken or \
+                    not any(k in taken for k, _ in closing):
+                return None
         planned = self.moved.get(deployment_id, {})
         running = self.runs(deployment_id)
         names: dict = {}
@@ -270,8 +277,11 @@ def plan(state, day: int, slots: int) -> list[dict]:
 def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
     """The walks and set steps of the policy over `ranked`."""
     by_pair: dict[tuple, list] = {}            # (deployment, package) -> positions
+    by_deployment: dict[str, list] = {}
     for i, row in enumerate(ranked):
         by_pair.setdefault((row[1], row[3]), []).append(i)
+        by_deployment.setdefault(row[1], []).append(i)
+    seals = [(d, p, tuple(k for k, _ in closing)) for _, d, _, p, closing in ranked]
     wanted_by: dict[str, set] = {}             # package -> packages some release requires it of
     for package, releases in build.state.requires.items():
         for reqs in releases.values():
@@ -282,6 +292,8 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
     queued = set(pending)
     touch: dict[str, int] = {}                 # deployment -> changes that may enable a set
     no_set: dict = {}                          # (deployment, package, closing) -> touch
+    set_pending = list(range(len(ranked)))     # heap of positions the set step must look at
+    set_queued = set(set_pending)
 
     def changed(deployment_id: str, package: str, key) -> None:
         """Mark what moving `package` to `key` on `deployment_id` may have made addable.
@@ -290,6 +302,10 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
         one some release of its own package has on it. A new shared slot never makes one
         addable: it is only taken while slots remain, and it saves no more than it uses."""
         touch[deployment_id] = touch.get(deployment_id, 0) + 1
+        for i in by_deployment.get(deployment_id, ()):
+            if i not in set_queued:
+                set_queued.add(i)
+                heapq.heappush(set_pending, i)
         running = build.runs(deployment_id)
         tied = set(wanted_by.get(package, ()))
         tied.update(dep for dep, _, _ in build.needs(package, running[package]))
@@ -316,10 +332,13 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
             build.add(deployment_id, package, key, version)
             done.add((deployment_id, package))
             changed(deployment_id, package, key)
-        for _, deployment_id, _, package, closing in ranked:   # set step
+        while set_pending:                     # set step: the first exposure with a set
+            i = heapq.heappop(set_pending)
+            set_queued.discard(i)
+            _, deployment_id, _, package, closing = ranked[i]
             if (deployment_id, package) in done:
                 continue
-            seal = (deployment_id, package, tuple(k for k, _ in closing))
+            seal = seals[i]
             if no_set.get(seal) == touch.get(deployment_id, 0):
                 continue
             found = build.fewest(deployment_id, package, closing)
