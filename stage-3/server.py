@@ -10,7 +10,7 @@ from service import Service
 
 DASHBOARD = PAGE.encode()
 
-MAX_BODY = 64 * 1024 * 1024
+MAX_BODY = 512 * 1024 * 1024        # room for an export of a full 180-day quarter
 
 
 class Server(ThreadingHTTPServer):

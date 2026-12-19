@@ -190,6 +190,10 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.change_log: list = []                # [deployment, day, criticality, windows]
         self.yanks: list = []                     # [eco/package, version as released, day]
         self.freezes: dict[str, list] = {}        # deployment -> [[from, until, day]]
+        self.floor = 0                            # lowest day as_of may name
+        self.segments: list = []                  # [dep, adv, eco/pkg, version, opened, from, to)
+        self.since: dict[str, dict] = {}          # dep -> adv -> day its open segment began
+        self.initial: dict[str, list] = {}        # dep -> [criticality, windows] at reset
         self.index()
 
     def index(self) -> None:
@@ -221,6 +225,16 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.order: list | None = None             # sorted (dep, adv) of open exposures
         self.coverage_cache: dict = {}            # planner: package -> (stamp, table)
         self.via_cache: dict = {}                 # deployment -> (stamp, {eco/pkg: [names]})
+        self.changes_by: dict[str, list] = {}     # dep -> [[day, criticality, windows]]
+        for deployment_id, day, criticality, windows in self.change_log:
+            self.changes_by.setdefault(deployment_id, []).append([day, criticality, windows])
+        self.scans_by: dict[str, tuple] = {}      # dep -> ([days], [scan_log positions])
+        for i, (deployment_id, day, _) in enumerate(self.scan_log):
+            days, where = self.scans_by.setdefault(deployment_id, ([], []))
+            days.append(day)
+            where.append(i)
+        self.past_cache: dict = {}                # day -> (keys, rows) of exposures then
+        self.via_past: dict = {}                  # (dep, scan position) -> via table
         self.release_count = sum(len(rows) for rows in self.releases.values())
 
     @staticmethod
@@ -248,6 +262,10 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             "change_log": self.change_log,
             "yanks": self.yanks,
             "freezes": self.freezes,
+            "floor": self.floor,
+            "segments": self.segments,
+            "since": [[d, a, day] for d, held in self.since.items() for a, day in held.items()],
+            "initial": self.initial,
         }
         text = canonical(state)
         return {"format": FORMAT, "state": state,
@@ -289,6 +307,11 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         made.change_log = state["change_log"]
         made.yanks = state["yanks"]
         made.freezes = state["freezes"]
+        made.floor = state["floor"]
+        made.segments = state["segments"]
+        for d, a, day in state["since"]:
+            made.since.setdefault(d, {})[a] = day
+        made.initial = state["initial"]
         made.index()
         return made
 
@@ -307,6 +330,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 "deployment_id": row["deployment_id"], "team_id": row["team_id"],
                 "criticality": row["criticality"], "windows": list(row["windows"]),
                 "packages": {}, "last_scan_day": None}
+            made.initial[row["deployment_id"]] = [row["criticality"], list(row["windows"])]
         made.index()
         return made
 
@@ -347,6 +371,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             running = self.deployments[deployment_id]["packages"][package]
             if inside(parse(ecosystem, running), self.ranges[advisory_id]):
                 self.exposures[deployment_id][advisory_id] = [package, running, effect["day"]]
+                self.since.setdefault(deployment_id, {})[advisory_id] = effect["day"]
                 self.order = None
 
     def apply_exploited(self, effect: dict) -> None:
@@ -371,8 +396,23 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                     now[advisory_id] = [package, running, before[2] if before else day]
         if set(now) != set(held):
             self.order = None
+        since = self.since.setdefault(deployment_id, {})
+        for advisory_id, (package, running, opened) in held.items():
+            after = now.get(advisory_id)
+            if after is None or after[1] != running:   # closed, or now runs another version
+                start = since.pop(advisory_id)
+                if start < day:                        # it stood at the end of a day
+                    self.segments.append([deployment_id, advisory_id, package, running,
+                                          opened, start, day])
+        for advisory_id, (_, running, _) in now.items():
+            before = held.get(advisory_id)
+            if before is None or before[1] != running:
+                since[advisory_id] = day
         self.exposures[deployment_id] = now
         self.via_cache.pop(deployment_id, None)
+        days, where = self.scans_by.setdefault(deployment_id, ([], []))
+        days.append(day)
+        where.append(len(self.scan_log))
         self.scan_log.append([deployment_id, day, effect["packages"]])
 
     def apply_change(self, effect: dict) -> None:
@@ -383,6 +423,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             row["windows"] = list(effect["windows"])
         self.change_log.append([effect["deployment_id"], effect["day"],
                                 effect.get("criticality"), effect.get("windows")])
+        self.changes_by.setdefault(effect["deployment_id"], []).append(
+            [effect["day"], effect.get("criticality"), effect.get("windows")])
 
     def apply_yank(self, effect: dict) -> None:
         package = effect["package"]
@@ -405,12 +447,32 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
     # -- reads --
     def deployment_view(self, deployment_id: str) -> dict:
         row = self.deployments[deployment_id]
-        return {"deployment_id": deployment_id, "team_id": row["team_id"],
-                "criticality": row["criticality"], "windows": list(row["windows"]),
-                "packages": [{"ecosystem": e, "package": p, "version": row["packages"][k]}
-                             for e, p, k in sorted((*split_key(k), k)
-                                                   for k in row["packages"])],
-                "last_scan_day": row["last_scan_day"]}
+        return deployment_record(deployment_id, row["team_id"], row["criticality"],
+                                 row["windows"], row["packages"], row["last_scan_day"])
+
+    # -- stored answers (§12) kept compact: a scan's or a plan's answer is rebuilt from the
+    # scan log or the plan it reports, so the export does not hold them twice --
+    def compact(self, effect, status: int, payload):
+        if effect is not None and status in (200, 201):
+            if effect["t"] == "scan":
+                row = self.deployments[effect["deployment_id"]]
+                return {"$ref": "scan", "at": len(self.scan_log) - 1,
+                        "criticality": row["criticality"], "windows": list(row["windows"])}
+            if effect["t"] == "plan":
+                return {"$ref": "plan", "day": effect["day"]}
+        return payload
+
+    def expand(self, stored):
+        if not isinstance(stored, dict) or "$ref" not in stored:
+            return stored
+        if stored["$ref"] == "plan":
+            plan = self.plans[stored["day"]]
+            return {"plan": {"day": plan["day"], "slots": plan["slots"],
+                             "upgrades": [dict(u) for u in plan["upgrades"]]}}
+        deployment_id, day, running = self.scan_log[stored["at"]]
+        return {"deployment": deployment_record(
+            deployment_id, self.deployments[deployment_id]["team_id"], stored["criticality"],
+            stored["windows"], running, day)}
 
     def advisory_view(self, advisory_id: str) -> dict:
         adv = self.advisories[advisory_id]
@@ -431,7 +493,12 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         cached = self.via_cache.get(deployment_id)
         if cached is not None and cached[0] == self.release_count:
             return cached[1]
-        running = self.deployments[deployment_id]["packages"]
+        table = self.via_table(self.deployments[deployment_id]["packages"])
+        self.via_cache[deployment_id] = (self.release_count, table)
+        return table
+
+    def via_table(self, running: dict) -> dict:
+        """via for each package of `running` ({eco/package: version as written})."""
         edges: dict[str, list] = {}
         required: set[str] = set()
         for package, version in running.items():
@@ -452,9 +519,77 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                     if nxt not in seen:
                         seen.add(nxt)
                         stack.append(nxt)
-        table = {package: sorted(names) for package, names in reach.items()}
-        self.via_cache[deployment_id] = (self.release_count, table)
-        return table
+        return {package: sorted(names) for package, names in reach.items()}
+
+    # -- the past (stage 3 "Reading the past"): the end of `day`, day < highest --
+    def scan_at(self, deployment_id: str, day: int):
+        """The scan_log position of the deployment's latest scan up to `day`, or None."""
+        days, where = self.scans_by.get(deployment_id, ((), ()))
+        i = bisect.bisect_right(days, day)
+        return where[i - 1] if i else None
+
+    def setting_at(self, deployment_id: str, day: int) -> tuple:
+        """(criticality, windows) the deployment had at the end of `day`."""
+        row = self.deployments[deployment_id]
+        criticality, windows = self.initial.get(deployment_id,
+                                                [row["criticality"], row["windows"]])
+        for changed, new_criticality, new_windows in self.changes_by.get(deployment_id, ()):
+            if changed > day:
+                break
+            if new_criticality is not None:
+                criticality = new_criticality
+            if new_windows is not None:
+                windows = new_windows
+        return criticality, list(windows)
+
+    def via_at(self, deployment_id: str, day: int) -> dict:
+        position = self.scan_at(deployment_id, day)
+        found = self.via_past.get((deployment_id, position))
+        if found is None:
+            if len(self.via_past) > 5000:
+                self.via_past.clear()
+            found = self.via_table({} if position is None else self.scan_log[position][2])
+            self.via_past[(deployment_id, position)] = found
+        return found
+
+    def past(self, day: int) -> tuple:
+        """(sorted [(dep, adv)], {(dep, adv): (eco/pkg, version, opened)}) of the exposures
+        open at the end of `day`. Days before the highest are final, so this is cached."""
+        found = self.past_cache.get(day)
+        if found is None:
+            rows = {(d, a): (p, v, opened) for d, a, p, v, opened, start, end in self.segments
+                    if start <= day < end}
+            for d, held in self.since.items():
+                current = self.exposures[d]
+                for a, start in held.items():
+                    if start <= day:
+                        p, v, opened = current[a]
+                        rows[(d, a)] = (p, v, opened)
+            found = (sorted(rows), rows)
+            if len(self.past_cache) >= 8:
+                self.past_cache.pop(next(iter(self.past_cache)))
+            self.past_cache[day] = found
+        return found
+
+    def past_view(self, deployment_id: str, advisory_id: str, row: tuple, day: int) -> dict:
+        package, running, opened = row
+        adv = self.advisories[advisory_id]
+        due = fix_by(opened, adv["severity"])
+        ecosystem, name = split_key(package)
+        return {"deployment_id": deployment_id, "advisory_id": advisory_id,
+                "ecosystem": ecosystem, "package": name, "version": running,
+                "via": self.via_at(deployment_id, day)[package],
+                "opened_day": opened, "fix_by": due,
+                "exploited": adv["exploited_day"] is not None and adv["exploited_day"] <= day,
+                "overdue": day > due}
+
+    def deployment_view_at(self, deployment_id: str, day: int) -> dict:
+        criticality, windows = self.setting_at(deployment_id, day)
+        position = self.scan_at(deployment_id, day)
+        running = {} if position is None else self.scan_log[position][2]
+        return deployment_record(deployment_id, self.deployments[deployment_id]["team_id"],
+                                 criticality, windows, running,
+                                 None if position is None else self.scan_log[position][1])
 
     def exposure_view(self, deployment_id: str, advisory_id: str) -> dict:
         package, running, opened = self.exposures[deployment_id][advisory_id]
@@ -474,6 +609,21 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         late = day > fix_by(opened, adv["severity"])
         return self.deployments[deployment_id]["criticality"] * adv["severity"] * \
             (10 if exploited else 1) * (5 if late else 1)
+
+
+def deployment_record(deployment_id: str, team_id: str, criticality: int, windows,  # pylint: disable=too-many-arguments,too-many-positional-arguments
+                      running: dict, last_scan_day) -> dict:
+    """A deployment as GET /deployments/{id} shows it."""
+    return {"deployment_id": deployment_id, "team_id": team_id,
+            "criticality": criticality, "windows": list(windows),
+            "packages": [{"ecosystem": e, "package": p, "version": running[k]}
+                         for e, p, k in sorted((*split_key(k), k) for k in running)],
+            "last_scan_day": last_scan_day}
+
+
+def digest(canon: str) -> str:
+    """What a stored §12 record keeps of a request body: enough to tell bodies apart."""
+    return "#" + hashlib.sha256(canon.encode()).hexdigest()
 
 
 def from_stage1(state: dict) -> dict:
@@ -507,6 +657,11 @@ def from_stage2(state: dict) -> dict:
     made = dict(state)
     made["releases"] = {p: [[v, day, []] for v, day in rows]
                         for p, rows in state["releases"].items()}
+    made["floor"] = state["highest"]              # no history before the import
+    made["segments"] = []
+    made["since"] = [[d, a, state["highest"]] for d, a, *_ in state["exposures"]]
+    made["initial"] = {d: [row["criticality"], list(row["windows"])]
+                       for d, row in state["deployments"].items()}
     return made
 
 
@@ -644,11 +799,12 @@ class Service:  # pylint: disable=too-many-public-methods
         key = request.headers.get("Idempotency-Key")
         caller = request.caller
         canon = canonical(body)
+        mark = digest(canon)
         record = self.state.idem.get((caller, key))
         if record is not None:
-            if record[0] != request.path or record[1] != canon:
+            if record[0] != request.path or record[1] not in (mark, canon):
                 raise ApiError(409, "idempotency_key_reuse")
-            return record[2], record[3]
+            return record[2], self.state.expand(record[3])
         effect = None
         if body["day"] < self.state.highest:
             status, payload = 409, error_body(ApiError(409, "stale_time"))
@@ -659,8 +815,9 @@ class Service:  # pylint: disable=too-many-public-methods
                 payload = respond()
             except ApiError as err:
                 status, payload, effect = err.status, error_body(err), None
-        self.state.idem[(caller, key)] = [request.path, canon, status, payload]
-        self.store.append({"i": [caller, key, request.path, canon, status, payload],
+        stored = self.state.compact(effect, status, payload)
+        self.state.idem[(caller, key)] = [request.path, mark, status, stored]
+        self.store.append({"i": [caller, key, request.path, mark, status, stored],
                            "e": effect})
         return status, payload
 
@@ -848,9 +1005,25 @@ class Service:  # pylint: disable=too-many-public-methods
     def get_deployment(self, request: Request, deployment_id: str):
         caller = self.authorise(request, "team", "ops")
         self.visible(caller, deployment_id)
-        return 200, {"deployment": self.state.deployment_view(deployment_id)}
+        query = request.query
+        if any(len(values) > 1 for values in query.values()):
+            raise invalid("a query parameter is repeated")
+        day = self.as_of(query)
+        if day is None or day == self.state.highest:
+            return 200, {"deployment": self.state.deployment_view(deployment_id)}
+        return 200, {"deployment": self.state.deployment_view_at(deployment_id, day)}
 
     # -- exposures, plans, summary --
+    def as_of(self, query: dict):
+        """The `as_of` day of a read, or None (stage 3 "Reading the past")."""
+        if "as_of" not in query:
+            return None
+        text = query["as_of"][0]
+        if not re.fullmatch(r"[0-9]{1,9}", text) or \
+                not self.state.floor <= int(text) <= self.state.highest:
+            raise invalid("as_of must be a day from the first readable day to the highest")
+        return int(text)
+
     def exposures(self, request: Request):
         caller = self.authorise(request, "team", "ops")
         query = request.query
@@ -869,32 +1042,41 @@ class Service:  # pylint: disable=too-many-public-methods
         if ecosystem is not None and ecosystem not in ECOSYSTEMS:
             raise invalid("ecosystem must be one of plain, wren, heron, crane")
         prefix = None if ecosystem is None else f"{ecosystem}/"
-        held = self.state.exposures
-        start = 0
-        order = self.state.open_order()
+        after = None
         if "after" in query:
             parts = query["after"][0].split("/")
             if len(parts) != 2 or not all(IDENT.fullmatch(p) for p in parts):
                 raise invalid("after must be <deployment_id>/<advisory_id>")
-            start = bisect.bisect_right(order, (parts[0], parts[1]))
+            after = (parts[0], parts[1])
+        day = self.as_of(query)
+        if day is None or day == self.state.highest:
+            held = self.state.exposures
+            order = self.state.open_order()
+            package_of = lambda d, a: held[d][a][0]  # noqa: E731
+            view = self.state.exposure_view
+        else:
+            order, rows = self.state.past(day)
+            package_of = lambda d, a: rows[(d, a)][0]  # noqa: E731
+            view = lambda d, a: self.state.past_view(d, a, rows[(d, a)], day)  # noqa: E731
+        start = 0 if after is None else bisect.bisect_right(order, after)
         team = caller[5:] if role(caller) == "team" else None
         deployments = self.state.deployments
         if only is not None:
             start = max(start, bisect.bisect_left(order, (only, "")))
-        rows, more = [], False
+        found, more = [], False
         for i in range(start, len(order)):
             deployment_id, advisory_id = order[i]
             if only is not None and deployment_id != only:
                 break
             if team is not None and deployments[deployment_id]["team_id"] != team:
                 continue
-            if prefix is not None and not held[deployment_id][advisory_id][0].startswith(prefix):
+            if prefix is not None and not package_of(deployment_id, advisory_id).startswith(prefix):
                 continue
-            if len(rows) == limit:
+            if len(found) == limit:
                 more = True
                 break
-            rows.append(self.state.exposure_view(deployment_id, advisory_id))
-        return 200, {"exposures": rows, "has_more": more}
+            found.append(view(deployment_id, advisory_id))
+        return 200, {"exposures": found, "has_more": more}
 
     def yank(self, request: Request):
         self.authorise(request, "feed")
@@ -947,14 +1129,28 @@ class Service:  # pylint: disable=too-many-public-methods
 
     def summary(self, request: Request):
         self.authorise(request, "ops")
-        state, day = self.state, self.state.highest
+        query = request.query
+        if any(len(values) > 1 for values in query.values()):
+            raise invalid("a query parameter is repeated")
+        state = self.state
+        day = self.as_of(query)
+        if day is None or day == state.highest:
+            day = state.highest
+            groups = ((d, state.deployments[d]["criticality"],
+                       [(a, opened) for a, (_, _, opened) in held.items()])
+                      for d, held in state.exposures.items())
+        else:
+            order, rows = state.past(day)
+            by: dict[str, list] = {}
+            for d, a in order:
+                by.setdefault(d, []).append((a, rows[(d, a)][2]))
+            groups = ((d, state.setting_at(d, day)[0], held) for d, held in by.items())
         count = overdue = exploited = risk = 0
-        for deployment_id, held in state.exposures.items():
-            criticality = state.deployments[deployment_id]["criticality"]
-            for advisory_id, (_, _, opened) in held.items():
+        for _, criticality, held in groups:
+            for advisory_id, opened in held:
                 adv = state.advisories[advisory_id]
                 late = day > fix_by(opened, adv["severity"])
-                flagged = adv["exploited_day"] is not None
+                flagged = adv["exploited_day"] is not None and adv["exploited_day"] <= day
                 count += 1
                 overdue += late
                 exploited += flagged
