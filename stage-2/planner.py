@@ -14,7 +14,8 @@ value still open:
 Then every remaining candidate of a shared package rides free on the best version already
 paid for that closes something for it, and while slots remain every other candidate takes its
 own best version. A plan is therefore short of `slots` only when every candidate is on it
-(rule 4). Every target closes an open exposure and is named as it was released.
+(rule 4). Every target closes an open exposure and is named as it was released. Upgrades
+are listed by their value to the deployment, most valuable first, then deployment, package.
 """
 from __future__ import annotations
 
@@ -89,7 +90,7 @@ def plan(state, day: int, slots: int) -> list[dict]:
     members: dict[str, list] = {}
     for deployment_id, package in values:
         members.setdefault(package, []).append(deployment_id)
-    assigned: dict[tuple, str] = {}            # (deployment, package) -> version
+    assigned: dict[tuple, tuple] = {}          # (deployment, package) -> (value, version)
     paid: dict[str, set] = {}                  # shared package -> version keys paid for
 
     def worth(package: str, key) -> int:
@@ -122,7 +123,7 @@ def plan(state, day: int, slots: int) -> list[dict]:
     while heap and used < slots:
         negative, kind, tie, package, key, version = heapq.heappop(heap)
         if kind == 0:
-            assigned[(tie, package)] = version
+            assigned[(tie, package)] = (-negative, version)
             used += 1
             continue
         now = worth(package, key)
@@ -136,7 +137,7 @@ def plan(state, day: int, slots: int) -> list[dict]:
         for deployment_id in members[package]:
             got = values[(deployment_id, package)].get(key)
             if (deployment_id, package) not in assigned and got is not None and got[0] > 0:
-                assigned[(deployment_id, package)] = version
+                assigned[(deployment_id, package)] = (got[0], version)
 
     rest = sorted((-best(options)[0], deployment_id, package)
                   for (deployment_id, package), options in values.items()
@@ -147,12 +148,13 @@ def plan(state, day: int, slots: int) -> list[dict]:
         free = [(options[k][0], k) for k in paid.get(package, ()) if k in options] \
             if shared else []
         if free:
-            assigned[(deployment_id, package)] = options[max(free)[1]][1]
+            assigned[(deployment_id, package)] = options[max(free)[1]]
         elif used < slots:
             _, key, version = best(options)
             used += 1
             if shared:
                 paid.setdefault(package, set()).add(key)
-            assigned[(deployment_id, package)] = version
+            assigned[(deployment_id, package)] = (options[key][0], version)
+    chosen = sorted((-value, d, p, v) for (d, p), (value, v) in assigned.items())
     return [{"deployment_id": d, "ecosystem": p.split("/", 1)[0], "package": p.split("/", 1)[1],
-             "version": v} for (d, p), v in sorted(assigned.items())]
+             "version": v} for _, d, p, v in chosen]
