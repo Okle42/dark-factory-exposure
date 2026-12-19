@@ -79,7 +79,9 @@ def fewest_set(world, plan, slots, done, d, key, closers):
     def newer(package):
         if (d, package) in done or package not in running:
             return []
-        return [v for v in world.targets(package) if world.older(package, running[package], v)]
+        return sorted((v for v in world.targets(package)
+                       if world.older(package, running[package], v)),
+                      key=lambda v: w.order(package.split("/")[0], v))   # oldest first (T4)
 
     level = [{key: v} for v in closers]
     seen = set()
