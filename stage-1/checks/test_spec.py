@@ -2,7 +2,8 @@
 
   BASE_URL=http://127.0.0.1:PORT CONTAINER=<name> python -m pytest -q test_spec.py
 
-CONTAINER names the running service container; the restart checks `docker kill` it and
+POLICY14=1 also requires the exact §14 target where a check would otherwise accept any
+closing version. CONTAINER names the running service container; the restart checks `docker kill` it and
 `docker start` it again (disk kept, as §2 says). Without CONTAINER those checks fail.
 """
 from __future__ import annotations
@@ -17,6 +18,7 @@ import pytest
 
 URL = os.environ.get("BASE_URL", "http://127.0.0.1:8080").rstrip("/")
 CONTAINER = os.environ.get("CONTAINER")
+POLICY14 = os.environ.get("POLICY14") == "1"   # also require exact §14 targets
 FEED, SCANNER, OPS = "feed-tok", "scanner-tok", "ops-tok"
 T1, T2 = "team-tok-1", "team-tok-2"
 
@@ -272,7 +274,9 @@ def test_changes_validation_and_effect():
     # day 4 is not in d1's new windows ([1]); 4 mod 7 = 4
     assert ok(post("/plans", {"day": 4, "slots": 5}, OPS), 201)["plan"]["upgrades"] == []
     up = ok(post("/plans", {"day": 8, "slots": 5}, OPS), 201)["plan"]["upgrades"]
-    assert [(u["deployment_id"], u["version"]) for u in up] == [("d1", "1.2.0")]
+    # rule 3/4: one upgrade of d1 libz to a released version outside A1's range
+    assert [(u["deployment_id"], u["package"]) for u in up] == [("d1", "libz")]
+    assert up[0]["version"] in (("1.2.0",) if POLICY14 else ("1.2.0", "1.10.0"))
 
 
 # ---- §3 stale_time ------------------------------------------------------------------------
@@ -421,7 +425,7 @@ def test_idempotent_replay_including_refusals_and_before_stale():
     assert (again.status_code, again.json()) == (201, first.json())
     p = post("/plans", {"day": 9, "slots": 1}, OPS, key="k1")
     assert p.status_code == 201
-    assert code(post("/releases", {"package": "a", "version": "x", "day": 9}, FEED, key="")) \
+    assert code(post("/releases", {"package": "a", "version": "3.0.0", "day": 9}, "feed-9", key="")) \
         == (422, "validation_failed")
     assert code(post("/releases", {"package": "a", "version": "3.0.0", "day": 9}, "feed-9",
                      key="k" * 201)) == (422, "validation_failed")
