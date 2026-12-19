@@ -16,6 +16,7 @@ import threading
 from urllib.parse import parse_qs, unquote
 
 import planner
+from rules import fix_by, inside, vkey
 
 from store import Store
 
@@ -107,12 +108,6 @@ def parse_json(raw: bytes):
 
 # ---- state ---------------------------------------------------------------------------------
 
-def vkey(text: str) -> tuple[int, int, int]:
-    """A valid version as comparable numbers."""
-    a, b, c = text.split(".")
-    return int(a), int(b), int(c)
-
-
 def need_package(value) -> str:
     if not isinstance(value, str) or not PACKAGE.fullmatch(value):
         raise invalid("package is not a valid name")
@@ -124,21 +119,6 @@ def need_version(value, what: str = "version") -> str:
         raise invalid(f"{what} is not a version")
     return value
 
-
-def inside(v: tuple, ranges: list[dict]) -> bool:
-    """Whether version `v` (as numbers) lies inside any of `ranges` (spec §3)."""
-    for r in ranges:
-        if (r["introduced"] is None or v >= vkey(r["introduced"])) and \
-                (r["fixed"] is None or v < vkey(r["fixed"])):
-            return True
-    return False
-
-
-BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
-
-
-def fix_by(opened_day: int, severity: int) -> int:
-    return opened_day + next(days for floor, days in BANDS if severity >= floor)
 
 
 class State:  # pylint: disable=too-many-instance-attributes,too-many-public-methods
@@ -174,7 +154,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 self.runners.setdefault(package, set()).add(deployment_id)
             self.exposures.setdefault(deployment_id, {})
         self.order: list | None = None             # sorted (dep, adv) of open exposures
-        self.closer_cache: dict = {}
+        self.coverage_cache: dict = {}            # planner: package -> (stamp, table)
 
     # -- document form (export, snapshot) --
     def to_doc(self) -> dict:
@@ -353,21 +333,6 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         late = day > fix_by(opened, adv["severity"])
         return self.deployments[deployment_id]["criticality"] * adv["severity"] * \
             (10 if exploited else 1) * (5 if late else 1)
-
-    def closers(self, deployment_id: str, advisory_id: str) -> list[str]:
-        """Released versions newer than the running one that close the exposure, oldest
-        first."""
-        package, running, _ = self.exposures[deployment_id][advisory_id]
-        versions = self.sorted_releases.get(package, [])
-        key = (advisory_id, running, len(versions))
-        found = self.closer_cache.get(key)
-        if found is None:
-            ranges = self.advisories[advisory_id]["ranges"]
-            at = vkey(running)
-            start = bisect.bisect_right(versions, (at, "\uffff"))
-            found = [v for k, v in versions[start:] if not inside(k, ranges)]
-            self.closer_cache[key] = found
-        return found
 
 
 # ---- reset validation ----------------------------------------------------------------------
