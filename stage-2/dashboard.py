@@ -150,6 +150,7 @@ PAGE = r"""<!doctype html>
   var empty = document.getElementById("empty");
   var count = document.getElementById("count");
   var token = null;          // the token the fleet was opened with
+  var shown = false;         // the last answer put the fleet on screen
   var serial = 0;            // answers of an older read are dropped
 
   function get(path) {
@@ -163,6 +164,7 @@ PAGE = r"""<!doctype html>
 
   function fail(message) {
     fleet.hidden = true;
+    shown = false;
     rows.textContent = "";
     errorBox.textContent = message;
     errorBox.hidden = false;
@@ -210,6 +212,7 @@ PAGE = r"""<!doctype html>
     errorBox.hidden = true;
     errorBox.textContent = "";
     fleet.hidden = false;
+    shown = true;
     refreshButton.disabled = false;
     statusLine.textContent = "Loaded: day " + summary.day + (select.value ?
       ", ecosystem " + select.value : ", all ecosystems") + ".";
@@ -218,6 +221,9 @@ PAGE = r"""<!doctype html>
   function load() {
     var mine = ++serial;
     var query = "?limit=" + LIMIT + (select.value ? "&ecosystem=" + encodeURIComponent(select.value) : "");
+    errorBox.hidden = true;          // nothing from the last answer stays up while loading
+    errorBox.textContent = "";
+    fleet.hidden = true;
     statusLine.textContent = "Loading…";
     openButton.disabled = refreshButton.disabled = true;
     Promise.all([get("/summary"), get("/exposures" + query)]).then(function (got) {
@@ -252,7 +258,7 @@ PAGE = r"""<!doctype html>
     if (event.key === "Enter") openButton.click();
   });
   refreshButton.addEventListener("click", function () { if (token !== null) load(); });
-  select.addEventListener("change", function () { if (token !== null && !fleet.hidden) load(); });
+  select.addEventListener("change", function () { if (token !== null && shown) load(); });
 })();
 </script>
 </body>
