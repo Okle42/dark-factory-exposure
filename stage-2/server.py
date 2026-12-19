@@ -5,7 +5,10 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from dashboard import PAGE
 from service import Service
+
+DASHBOARD = PAGE.encode()
 
 MAX_BODY = 64 * 1024 * 1024
 
@@ -35,6 +38,9 @@ def make_handler(service: Service):
                 return
             raw = self.rfile.read(size) if size else b""
             path, _, query = self.path.partition("?")
+            if path == "/dashboard" and self.command == "GET":
+                self._send(200, DASHBOARD, "text/html; charset=utf-8")
+                return
             try:
                 status, payload = service.handle(self.command, path, query, self.headers, raw)
             except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -42,11 +48,13 @@ def make_handler(service: Service):
                 status, payload = 500, b'{"error":{"code":"internal","message":"internal"}}'
             self._send(status, payload)
 
-        def _send(self, status: int, payload: bytes | None) -> None:
+        def _send(self, status: int, payload: bytes | None,
+                  kind: str = "application/json") -> None:
             body = payload or b""
             self.send_response(status)
             if payload is not None:
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", kind)
+                self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             if body:
