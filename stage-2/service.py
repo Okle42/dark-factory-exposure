@@ -23,6 +23,7 @@ from store import Store
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 IDENT = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 FORMAT = "exposure-service-export/2"
+STAGE1_FORMAT = "exposure-service-export/1"    # what the stage-1 service exported
 SIGNING = b"exposure-service-export-signature"   # marks documents this service produced
 
 
@@ -159,6 +160,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.plans: dict[int, dict] = {}
         self.scan_log: list = []                  # [deployment, day, {eco/pkg: version}]
         self.change_log: list = []                # [deployment, day, criticality, windows]
+        self.yanks: list = []                     # [eco/package, version as released, day]
+        self.freezes: dict[str, list] = {}        # deployment -> [[from, until, day]]
         self.index()
 
     def index(self) -> None:
@@ -176,13 +179,16 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             self.by_package.setdefault(f"{adv['ecosystem']}/{adv['package']}", []).append(
                 advisory_id)
             self.ranges[advisory_id] = range_keys(adv["ecosystem"], adv["ranges"])
+        self.yanked: dict[str, set] = {}          # eco/package -> version keys yanked
+        for package, v, _ in self.yanks:
+            self.yanked.setdefault(package, set()).add(parse(split_key(package)[0], v))
         self.runners: dict[str, set[str]] = {}
         for deployment_id, row in self.deployments.items():
             for package in row["packages"]:
                 self.runners.setdefault(package, set()).add(deployment_id)
             self.exposures.setdefault(deployment_id, {})
         self.order: list | None = None             # sorted (dep, adv) of open exposures
-        self.coverage_cache: dict = {}            # planner: package -> (stamp, table)
+        self.closer_cache: dict = {}              # planner: (adv, running, counts) -> closers
 
     # -- document form (export, snapshot) --
     def to_doc(self) -> dict:
@@ -201,6 +207,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             "plans": [self.plans[d] for d in sorted(self.plans)],
             "scan_log": self.scan_log,
             "change_log": self.change_log,
+            "yanks": self.yanks,
+            "freezes": self.freezes,
         }
         text = canonical(state)
         return {"format": FORMAT, "state": state,
@@ -210,13 +218,16 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
     def from_doc(cls, doc) -> "State":
         """The state a document describes; ValueError for a document this service did not
         produce."""
-        if not isinstance(doc, dict) or doc.get("format") != FORMAT or set(doc) != \
-                {"format", "state", "signature"} or not isinstance(doc["signature"], str):
+        if not isinstance(doc, dict) or doc.get("format") not in (FORMAT, STAGE1_FORMAT) or \
+                set(doc) != {"format", "state", "signature"} or \
+                not isinstance(doc["signature"], str):
             raise ValueError("not an export of this service")
         state = doc["state"]
         want = hmac.new(SIGNING, canonical(state).encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(want, doc["signature"]):
             raise ValueError("signature does not match")
+        if doc["format"] == STAGE1_FORMAT:
+            state = from_stage1(state)
         made = cls()
         made.highest = state["highest"]
         made.teams = {t: {"team_id": t} for t in state["teams"]}
@@ -234,6 +245,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         made.plans = {p["day"]: p for p in state["plans"]}
         made.scan_log = state["scan_log"]
         made.change_log = state["change_log"]
+        made.yanks = state["yanks"]
+        made.freezes = state["freezes"]
         made.index()
         return made
 
@@ -325,6 +338,20 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.change_log.append([effect["deployment_id"], effect["day"],
                                 effect.get("criticality"), effect.get("windows")])
 
+    def apply_yank(self, effect: dict) -> None:
+        package = effect["package"]
+        self.yanks.append([package, effect["version"], effect["day"]])
+        self.yanked.setdefault(package, set()).add(parse(split_key(package)[0],
+                                                         effect["version"]))
+
+    def apply_freeze(self, effect: dict) -> None:
+        self.freezes.setdefault(effect["deployment_id"], []).append(
+            [effect["from"], effect["until"], effect["day"]])
+
+    def frozen(self, deployment_id: str, day: int) -> bool:
+        return any(start <= day <= until for start, until, _ in
+                   self.freezes.get(deployment_id, ()))
+
     def apply_plan(self, effect: dict) -> None:
         self.plans[effect["day"]] = {"day": effect["day"], "slots": effect["slots"],
                                      "upgrades": effect["upgrades"]}
@@ -369,6 +396,32 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         late = day > fix_by(opened, adv["severity"])
         return self.deployments[deployment_id]["criticality"] * adv["severity"] * \
             (10 if exploited else 1) * (5 if late else 1)
+
+
+def from_stage1(state: dict) -> dict:
+    """A stage-1 export's state in this service's form: every package in `plain`. Responses
+    completed before the export are kept exactly as they were."""
+    plain = "plain/"
+    made = dict(state)
+    made["deployments"] = {
+        d: {**row, "packages": {plain + p: v for p, v in row["packages"].items()}}
+        for d, row in state["deployments"].items()}
+    made["releases"] = {plain + p: [[v, day] for v, day in versions.items()]
+                        for p, versions in state["releases"].items()}
+    made["advisories"] = {a: {"advisory_id": adv["advisory_id"], "ecosystem": "plain",
+                              **{k: v for k, v in adv.items() if k != "advisory_id"}}
+                          for a, adv in state["advisories"].items()}
+    made["exposures"] = [[d, a, plain + p, v, opened]
+                         for d, a, p, v, opened in state["exposures"]]
+    made["plans"] = [{**plan, "upgrades": [{"deployment_id": u["deployment_id"],
+                                            "ecosystem": "plain", "package": u["package"],
+                                            "version": u["version"]}
+                                           for u in plan["upgrades"]]}
+                     for plan in state["plans"]]
+    made["scan_log"] = [[d, day, {plain + p: v for p, v in packages.items()}]
+                        for d, day, packages in state["scan_log"]]
+    made["yanks"], made["freezes"] = [], {}
+    return made
 
 
 # ---- reset validation ----------------------------------------------------------------------
@@ -450,6 +503,8 @@ class Service:  # pylint: disable=too-many-public-methods
             ("GET", re.compile(r"/exposures"), self.exposures),
             ("POST", re.compile(r"/plans"), self.make_plan),
             ("GET", re.compile(r"/summary"), self.summary),
+            ("POST", re.compile(r"/yanks"), self.yank),
+            ("POST", re.compile(r"/freezes"), self.freeze),
         ]
 
     # -- plumbing --
@@ -755,6 +810,40 @@ class Service:  # pylint: disable=too-many-public-methods
                 break
             rows.append(self.state.exposure_view(deployment_id, advisory_id))
         return 200, {"exposures": rows, "has_more": more}
+
+    def yank(self, request: Request):
+        self.authorise(request, "feed")
+        body = self.start(request, {"package", "version", "day"}, {"ecosystem"})
+        ecosystem = need_ecosystem(body)
+        name = need_package(body["package"])
+        key = need_version(ecosystem, body["version"])
+        package = f"{ecosystem}/{name}"
+
+        def act():
+            released = self.state.released.get(package, {}).get(key)
+            if released is None:
+                raise ApiError(409, "unknown_release")
+            if key in self.state.yanked.get(package, ()):
+                raise ApiError(409, "already_yanked")
+            effect = {"t": "yank", "package": package, "version": released, "day": body["day"]}
+            return 200, effect, lambda: {"yank": {"ecosystem": ecosystem, "package": name,
+                                                   "version": released, "day": body["day"]}}
+        return self.idempotent(request, body, act)
+
+    def freeze(self, request: Request):
+        caller = self.authorise(request, "team", "ops")
+        body = self.start(request, {"deployment_id", "from", "until", "day"})
+        deployment_id = need_id(body["deployment_id"], "deployment_id")
+        need_int(body["from"], body["day"], None, "from")
+        need_int(body["until"], body["from"], None, "until")
+
+        def act():
+            self.visible(caller, deployment_id)
+            effect = {"t": "freeze", "deployment_id": deployment_id, "from": body["from"],
+                      "until": body["until"], "day": body["day"]}
+            return 201, effect, lambda: {"freeze": {k: body[k] for k in
+                                                    ("deployment_id", "from", "until", "day")}}
+        return self.idempotent(request, body, act)
 
     def make_plan(self, request: Request):
         self.authorise(request, "ops")
