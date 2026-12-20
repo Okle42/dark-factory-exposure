@@ -28,6 +28,7 @@ STAGE3_FORMAT = "exposure-service-export/3"    # what the stage-3 service export
 STAGE2_FORMAT = "exposure-service-export/2"    # what the stage-2 service exported
 STAGE1_FORMAT = "exposure-service-export/1"    # what the stage-1 service exported
 BIG = 1 << 62                                     # a span still open closes after every day
+LATE = 14                                         # stage 4: how many days a scan may lag
 SIGNING = b"exposure-service-export-signature"   # marks documents this service produced
 
 
@@ -197,6 +198,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.spans: dict[str, dict] = {}          # dep -> adv -> [[opened, closed or None]]
         self.accepts: dict[tuple, list] = {}      # (dep, adv) -> [[from, until, seq]]
         self.seq = 0                              # effects accepted so far
+        self.rises: list = []                     # [day, seq] of each effect raising highest
+        self.settled = 0                          # lowest day a late scan or `known` may name
         self.initial: dict[str, list] = {}        # dep -> [criticality, windows] at reset
         self.index()
 
@@ -242,6 +245,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.hist = None                          # see `history`
         self.hist_stamp = -1
         self.summary_past: dict = {}              # day -> GET /summary as_of that day
+        self.known_cache: dict = {}               # (day, known) -> see `known_state`
+        self.rev_keys: dict = {}                  # (advisory, revision) -> range keys
         self.via_past: dict = {}                  # (dep, scan position) -> via table
         self.release_count = sum(len(rows) for rows in self.releases.values())
 
@@ -275,6 +280,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                       for a, spans in held.items() for span in spans],
             "accepts": [[d, a, *row] for (d, a), rows in self.accepts.items() for row in rows],
             "seq": self.seq,
+            "rises": self.rises,
+            "settled": self.settled,
             "initial": self.initial,
         }
         text = canonical(state)
@@ -326,6 +333,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         for d, a, *row in state["accepts"]:
             made.accepts.setdefault((d, a), []).append(row)
         made.seq = state["seq"]
+        made.rises = state["rises"]
+        made.settled = state["settled"]
         made.initial = state["initial"]
         made.index()
         return made
@@ -353,8 +362,15 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
     def apply(self, effect: dict) -> None:
         self.summary_now = None
         getattr(self, f"apply_{effect['t']}")(effect)
-        self.highest = max(self.highest, effect["day"])
+        if effect["day"] > self.highest:
+            self.rises.append([effect["day"], self.seq])
+            self.highest = effect["day"]
         self.seq += 1
+
+    def cutoff(self, known: int):
+        """The seq of the first effect with a day above `known`, or None if there is none."""
+        i = bisect.bisect_right(self.rises, [known, float("inf")])
+        return self.rises[i][1] if i < len(self.rises) else None
 
     def apply_token(self, effect: dict) -> None:
         caller, token = effect["caller"], effect["token"]
@@ -451,6 +467,9 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
 
     def apply_scan(self, effect: dict) -> None:
         deployment_id, day = effect["deployment_id"], effect["day"]
+        if day < self.highest:
+            self.late_scan(effect)
+            return
         row = self.deployments[deployment_id]
         for package in row["packages"]:
             self.runners[package].discard(deployment_id)
@@ -477,6 +496,114 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         days.append(day)
         where.append(len(self.scan_log))
         self.scan_log.append([deployment_id, day, effect["packages"], self.seq])
+
+    def late_scan(self, effect: dict) -> None:
+        """Stage 4 "Late scans": a scan dated before the highest day. It goes in the
+        deployment's scans in (day, seq) order, and the deployment's exposures are worked out
+        again from its day on."""
+        deployment_id, day = effect["deployment_id"], effect["day"]
+        days, where = self.scans_by.setdefault(deployment_id, ([], []))
+        i = bisect.bisect_right(days, day)
+        days.insert(i, day)
+        where.insert(i, len(self.scan_log))
+        self.scan_log.append([deployment_id, day, effect["packages"], self.seq])
+        row = self.deployments[deployment_id]
+        for package in row["packages"]:
+            self.runners[package].discard(deployment_id)
+        row["packages"] = dict(self.scan_log[where[-1]][2])
+        row["last_scan_day"] = days[-1]
+        for package in row["packages"]:
+            self.runners.setdefault(package, set()).add(deployment_id)
+        spans, _ = self.derive(deployment_id, day)
+        self.spans[deployment_id] = spans
+        self.exposures[deployment_id] = {}
+        for advisory_id, rows in spans.items():
+            if rows[-1][1] is None:
+                package = self.package_of(advisory_id)
+                self.exposures[deployment_id][advisory_id] = [
+                    package, row["packages"][package], rows[-1][0]]
+        self.order = None
+        self.via_cache.pop(deployment_id, None)
+        self.hist_stamp = -1
+        self.summary_past.clear()
+
+    def covering(self, advisory_id: str, moment: tuple):
+        """The range keys of an advisory at `moment` (day, seq), or None if it covers
+        nothing then (not yet published, or withdrawn)."""
+        adv = self.advisories[advisory_id]
+        if adv["withdrawn_day"] is not None and (adv["withdrawn_day"], adv["gone"]) <= moment:
+            return None
+        found = None
+        for i, rev in enumerate(adv["revs"]):
+            if (rev[0], rev[1]) > moment:
+                break
+            found = i
+        if found is None:
+            return None
+        keys = self.rev_keys.get((advisory_id, found))
+        if keys is None:
+            keys = self.rev_keys[(advisory_id, found)] = range_keys(
+                adv["ecosystem"], adv["revs"][found][2])
+        return keys
+
+    def derive(self, deployment_id: str, start: int, stop: int | None = None,  # pylint: disable=too-many-locals,too-many-branches
+               cut: int | None = None) -> tuple:
+        """(spans, running at the end) of a deployment's exposures worked out again moment by
+        moment from day `start` (up to day `stop`), counting only scans with seq below `cut`.
+        What holds at the end of day start - 1 is as now known; no scan left out is dated
+        before `start`."""
+        spans: dict[str, list] = {}
+        for advisory_id, rows in self.spans.get(deployment_id, {}).items():
+            kept = [[opened, None if closed is None or closed >= start else closed]
+                    for opened, closed in rows if opened < start]
+            if kept:
+                spans[advisory_id] = kept
+        before = self.scan_at(deployment_id, start - 1)
+        running = {} if before is None else self.scan_log[before][2]
+        moments = []
+        days, where = self.scans_by.get(deployment_id, ((), ()))
+        ran = set(running)
+        for i in range(bisect.bisect_left(days, start), len(days)):
+            if stop is not None and days[i] > stop:
+                break
+            _, day, packages, seq = self.scan_log[where[i]]
+            if cut is None or seq < cut:
+                moments.append((day, seq, packages, None))
+                ran.update(packages)
+        for package in ran:
+            for advisory_id in self.by_package.get(package, ()):
+                adv = self.advisories[advisory_id]
+                for day, seq, *_ in adv["revs"]:
+                    if day >= start and (stop is None or day <= stop):
+                        moments.append((day, seq, None, advisory_id))
+                gone = adv["withdrawn_day"]
+                if gone is not None and gone >= start and (stop is None or gone <= stop):
+                    moments.append((gone, adv["gone"], None, advisory_id))
+        moments.sort(key=lambda m: (m[0], m[1]))
+        for day, seq, packages, changed in moments:
+            if packages is not None:
+                running = packages
+                check = {a for p in running for a in self.by_package.get(p, ())}
+                check.update(a for a, rows in spans.items() if rows[-1][1] is None)
+            else:
+                check = {changed}
+            for advisory_id in sorted(check):
+                package = self.package_of(advisory_id)
+                v = running.get(package)
+                keys = None if v is None else self.covering(advisory_id, (day, seq))
+                now = keys is not None and inside(parse(split_key(package)[0], v), keys)
+                rows = spans.get(advisory_id)
+                held = rows is not None and rows[-1][1] is None
+                if now and not held:
+                    spans.setdefault(advisory_id, []).append([day, None])
+                elif held and not now:
+                    if rows[-1][0] == day:
+                        rows.pop()
+                        if not rows:
+                            del spans[advisory_id]
+                    else:
+                        rows[-1][1] = day
+        return spans, running
 
     def apply_change(self, effect: dict) -> None:
         row = self.deployments[effect["deployment_id"]]
@@ -519,7 +646,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         if effect is not None and status in (200, 201):
             if effect["t"] == "scan":
                 row = self.deployments[effect["deployment_id"]]
-                return {"$ref": "scan", "at": len(self.scan_log) - 1,
+                return {"$ref": "scan", "at": self.scans_by[effect["deployment_id"]][1][-1],
+                        "day": row["last_scan_day"],
                         "criticality": row["criticality"], "windows": list(row["windows"])}
             if effect["t"] == "plan":
                 return {"$ref": "plan", "day": effect["day"]}
@@ -533,6 +661,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             return {"plan": {"day": plan["day"], "slots": plan["slots"],
                              "upgrades": [dict(u) for u in plan["upgrades"]]}}
         deployment_id, day, running, _ = self.scan_log[stored["at"]]
+        day = stored.get("day", day)
         return {"deployment": deployment_record(
             deployment_id, self.deployments[deployment_id]["team_id"], stored["criticality"],
             stored["windows"], running, day)}
@@ -642,6 +771,64 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         position = self.scan_at(deployment_id, day)
         return {} if position is None else self.scan_log[position][2]
 
+    def known_state(self, day: int, known: int) -> tuple:
+        """(cut, {dep: ([(adv, opened)], running, via)}) for reading the end of `day` as known
+        at the end of day `known` < highest: only requests accepted before the first one
+        dated after `known` (seq below `cut`) count. Only scans can be dated up to `day` and
+        accepted after it, so a deployment with none of those reads as now known; the others
+        are worked out again from the first such scan. Final, so cached."""
+        found = self.known_cache.get((day, known))
+        if found is not None:
+            return found
+        cut = self.cutoff(known)
+        derived: dict = {}
+        for d, (days, where) in self.scans_by.items():
+            first = next((days[i] for i in range(bisect.bisect_right(days, day))
+                          if self.scan_log[where[i]][3] >= cut), None)
+            if first is None:
+                continue
+            spans, running = self.derive(d, first, day, cut)
+            held = sorted((a, rows[-1][0]) for a, rows in spans.items()
+                          if rows[-1][0] <= day and (rows[-1][1] is None or day < rows[-1][1]))
+            derived[d] = (held, running, self.via_table(running))
+        found = (cut, derived)
+        if len(self.known_cache) >= 64:
+            self.known_cache.pop(next(iter(self.known_cache)))
+        self.known_cache[(day, known)] = found
+        return found
+
+    def known_rows(self, day: int, known: int, low: tuple | None = None, strict: bool = False):
+        """(dep, adv, opened) of each exposure open at the end of `day` as known at the end of
+        day `known`, in (dep, adv) order from key `low` on (after it, if `strict`)."""
+        derived = self.known_state(day, known)[1]
+        rows, keys = self.history(day)
+        if low is None:
+            start = 0
+        else:
+            start = (bisect.bisect_right if strict else bisect.bisect_left)(keys, low)
+        extra = [(d, a, opened) for d in sorted(derived) for a, opened in derived[d][0]
+                 if low is None or (d, a) > low or (not strict and (d, a) == low)]
+        j = 0
+        for i in range(start, len(rows)):
+            d, a, opened, closed = rows[i]
+            while j < len(extra) and extra[j][:2] < (d, a):
+                yield extra[j]
+                j += 1
+            if opened <= day < closed and d not in derived:
+                yield d, a, opened
+        yield from extra[j:]
+
+    def known_view(self, deployment_id: str, advisory_id: str, opened: int, day: int,
+                   known: int) -> dict:
+        cut, derived = self.known_state(day, known)
+        package = self.package_of(advisory_id)
+        if deployment_id in derived:
+            _, running, via = derived[deployment_id]
+        else:
+            running, via = self.running_at(deployment_id, day), self.via_at(deployment_id, day)
+        return self.record(deployment_id, advisory_id, (package, running[package], opened),
+                           day, via, cut)
+
     def package_of(self, advisory_id: str) -> str:
         adv = self.advisories[advisory_id]
         return f"{adv['ecosystem']}/{adv['package']}"
@@ -661,7 +848,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         return max((until for start, until, _ in rows if start <= day <= until), default=None)
 
     def record(self, deployment_id: str, advisory_id: str, row: tuple, day: int,  # pylint: disable=too-many-arguments,too-many-positional-arguments
-               via: dict) -> dict:
+               via: dict, cut: int | None = None) -> dict:
         """An exposure record as read on `day`."""
         package, running, opened = row
         adv = self.advisories[advisory_id]
@@ -671,7 +858,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         return {"deployment_id": deployment_id, "advisory_id": advisory_id,
                 "ecosystem": ecosystem, "package": name, "version": running,
                 "via": via[package], "opened_day": opened, "fix_by": due,
-                "exploited": adv["exploited_day"] is not None and adv["exploited_day"] <= day,
+                "exploited": adv["exploited_day"] is not None and adv["exploited_day"] <= day
+                and (cut is None or adv["flagged"] < cut),
                 "overdue": day > due and until is None, "accepted_until": until}
 
     def past_view(self, deployment_id: str, advisory_id: str, opened: int, day: int) -> dict:
@@ -781,6 +969,8 @@ def from_stage3(state: dict) -> dict:
                            key=lambda s: (s[0], s[1], s[2]))
     made["accepts"] = []
     made["seq"] = 1
+    made["rises"] = []
+    made["settled"] = state["highest"]            # no late scan or `known` before the import
     return made
 
 
@@ -915,7 +1105,7 @@ class Service:  # pylint: disable=too-many-public-methods
         if key is None or not 1 <= len(key) <= 200:
             raise invalid("Idempotency-Key must be 1 to 200 characters")
 
-    def idempotent(self, request: Request, body: dict, act):
+    def idempotent(self, request: Request, body: dict, act, late: bool = False):
         """§12 and §3 around a validated change: replay a repeated key, refuse a stale day,
         otherwise run `act()` -> (status, effect, respond) and journal it."""
         key = request.headers.get("Idempotency-Key")
@@ -928,7 +1118,9 @@ class Service:  # pylint: disable=too-many-public-methods
                 raise ApiError(409, "idempotency_key_reuse")
             return record[2], self.state.expand(record[3])
         effect = None
-        if body["day"] < self.state.highest:
+        lowest = max(self.state.highest - LATE, self.state.settled) if late else \
+            self.state.highest
+        if body["day"] < lowest:
             status, payload = 409, error_body(ApiError(409, "stale_time"))
         else:
             try:
@@ -1172,7 +1364,7 @@ class Service:  # pylint: disable=too-many-public-methods
             effect = {"t": "scan", "deployment_id": deployment_id, "packages": running,
                       "day": body["day"]}
             return 200, effect, lambda: {"deployment": self.state.deployment_view(deployment_id)}
-        return self.idempotent(request, body, act)
+        return self.idempotent(request, body, act, late=True)
 
     def change(self, request: Request, deployment_id: str):
         self.authorise(request, "ops")
@@ -1214,6 +1406,17 @@ class Service:  # pylint: disable=too-many-public-methods
             raise invalid("as_of must be a day from the first readable day to the highest")
         return int(text)
 
+    def known(self, query: dict, day):
+        """The `known` day of a read (stage 4 "Reading what was known"), or None; checked
+        after `as_of`."""
+        if "known" not in query:
+            return None
+        text = query["known"][0]
+        if day is None or not re.fullmatch(r"[0-9]{1,9}", text) or \
+                not max(day, self.state.settled) <= int(text) <= self.state.highest:
+            raise invalid("known must be a day from as_of to the highest, with as_of")
+        return None if int(text) == self.state.highest else int(text)
+
     def exposures(self, request: Request):
         caller = self.authorise(request, "team", "ops")
         query = request.query
@@ -1239,9 +1442,16 @@ class Service:  # pylint: disable=too-many-public-methods
                 raise invalid("after must be <deployment_id>/<advisory_id>")
             after = (parts[0], parts[1])
         day = self.as_of(query)
+        known = self.known(query, day)
         state = self.state
         team = caller[5:] if role(caller) == "team" else None
-        if day is None or day == state.highest:
+        if known is not None:
+            low, strict = after, True
+            if only is not None and (after is None or (only, "") > after):
+                low, strict = (only, ""), False
+            rows = state.known_rows(day, known, low, strict)
+            view = lambda d, a, opened: state.known_view(d, a, opened, day, known)  # noqa: E731
+        elif day is None or day == state.highest:
             order = state.open_order()
             start = 0 if after is None else bisect.bisect_right(order, after)
             if only is not None:
@@ -1326,7 +1536,13 @@ class Service:  # pylint: disable=too-many-public-methods
             raise invalid("a query parameter is repeated")
         state = self.state
         day = self.as_of(query)
-        if day is None or day == state.highest:
+        known = self.known(query, day)
+        cut = None
+        if known is not None:
+            cut = state.known_state(day, known)[0]
+            rows = state.known_rows(day, known)
+            criticality = {d: state.setting_at(d, day)[0] for d in state.deployments}
+        elif day is None or day == state.highest:
             if state.summary_now is not None:
                 return 200, dict(state.summary_now)
             day = state.highest
@@ -1348,7 +1564,8 @@ class Service:  # pylint: disable=too-many-public-methods
                 severity = state.severity_on(advisory_id, day)
                 term = terms[advisory_id] = (
                     severity, fix_by(0, severity),
-                    adv["exploited_day"] is not None and adv["exploited_day"] <= day)
+                    adv["exploited_day"] is not None and adv["exploited_day"] <= day and
+                    (cut is None or adv["flagged"] < cut))
             severity, band, flagged = term
             accepted = (deployment_id, advisory_id) in accepts and \
                 state.accepted_until(deployment_id, advisory_id, day) is not None
@@ -1361,7 +1578,9 @@ class Service:  # pylint: disable=too-many-public-methods
                     (5 if late else 1)
         body = {"day": day, "open_exposures": count, "overdue": overdue,
                 "exploited_open": exploited, "risk": risk}
-        if day == state.highest:
+        if known is not None:
+            pass
+        elif day == state.highest:
             state.summary_now = dict(body)
         else:
             if len(state.summary_past) >= 256:
