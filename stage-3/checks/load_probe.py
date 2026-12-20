@@ -84,14 +84,21 @@ def v(k):
     return f"1.{k}.0"
 
 
-def sets_part(p: Probe, k: int) -> None:
+def sets_part(p: Probe, k: int, chain: bool = False) -> None:
+    """Lockstep clusters of k; with `chain`, package i at 1.r.0 requires packages i+1..i+10
+    at 1.r.x and each deployment runs 30 consecutive packages, so the block's tail requires
+    packages the deployment does not run (deep chains, many dead branches)."""
     p.must(p.req("reset", "POST", "/_test/reset", json=fleet(), limit=10)[0], 204)
     clusters = [list(range(c, min(c + k, 100))) for c in range(0, 100, k)]
+    if chain:
+        clusters = [list(range(100))]
     for members in clusters:
         for i in members:
             for r in range(30):
+                others = range(i + 1, min(i + 11, 100)) if chain else \
+                    [j for j in members if j != i]
                 req = [{"package": name(j), "range": {"introduced": v(r), "fixed": v(r + 1)}}
-                       for j in members if j != i][:10]
+                       for j in others][:10]
                 p.must(p.req("release", "POST", "/releases", FEED, json={
                     "ecosystem": "wren", "package": name(i), "version": v(r), "day": 0,
                     "requires": req})[0], 201)
@@ -104,23 +111,72 @@ def sets_part(p: Probe, k: int) -> None:
     for d in range(300):
         start = (d * 3) % len(clusters)
         pkgs, c = [], start
-        while len(pkgs) + len(clusters[c % len(clusters)]) <= 30:
+        while not chain and len(pkgs) + len(clusters[c % len(clusters)]) <= 30:
             pkgs += clusters[c % len(clusters)]
             c += 1
+        if chain:
+            pkgs = list(range((d * 7) % 71, (d * 7) % 71 + 30))
         base = d % 3
         p.must(p.req("scan", "POST", f"/deployments/dep{d:03d}/scans", SCANNER, json={
             "day": 0, "packages": [{"ecosystem": "wren", "package": name(i), "version": v(base)}
                                    for i in pkgs]})[0], 200)
     s = p.must(p.req("summary", "GET", "/summary", OPS)[0], 200).json()
-    print(f"K={k}: open exposures {s['open_exposures']}")
+    tag = "chain" if chain else f"K={k}"
+    print(f"{tag}: open exposures {s['open_exposures']}")
+    got = {}
     for day, slots in enumerate((1000, k, k - 1, 1)):   # one plan per day
         if slots < 1:
             continue
-        r, dt = p.req(f"plan K={k} slots={slots}", "POST", "/plans", OPS,
+        r, dt = p.req(f"plan {tag} slots={slots}", "POST", "/plans", OPS,
                       json={"day": day, "slots": slots})
         p.must(r, 201)
         up = r.json()["plan"]["upgrades"]
-        print(f"  K={k} slots={slots}: {dt:.3f}s, {len(up)} upgrades")
+        got[slots] = up
+        print(f"  {tag} slots={slots}: {dt:.3f}s, {len(up)} upgrades")
+        if chain and slots == 1000:
+            # deployments whose block is pk70..pk99 can move the whole block to 1.29.0 in
+            # one 30-upgrade set (pk99 requires nothing), closing every exposure they have;
+            # rule 4 then requires each of them to be in a plan that has slots to spare
+            whole = [f"dep{d:03d}" for d in range(300) if (d * 7) % 71 == 70]
+            planned = {u["deployment_id"] for u in up}
+            left = [d for d in whole if d not in planned]
+            print(f"  chain rule 4: {len(whole)} deployments can close all exposures with a "
+                  f"30-upgrade set; {len(left)} left with no upgrade: {left[:5]}")
+            if left:
+                p.over.append(("chain rule 4: sets left out with slots to spare", left[:5]))
+    if not chain and k in got:
+        # a cluster's K-set that the slots=K plan holds is a set rule 3 allows on its own
+        # (lockstep, K slots); a deployment it holds that the slots=1000 plan leaves without
+        # any upgrade breaks rule 4 there (that plan uses far fewer than 1000 - K slots)
+        big = {u["deployment_id"] for u in got[1000]}
+        used = len({(u["package"], u["version"]) for u in got[1000]})
+        missing = sorted({u["deployment_id"] for u in got[k]} - big)
+        if missing and used + k <= 1000:
+            d = missing[0]
+            example = sorted((u["package"], u["version"]) for u in got[k]
+                             if u["deployment_id"] == d)
+            print(f"  {tag} rule 4: slots=1000 plan uses {used} slots and leaves "
+                  f"{len(missing)} deployments the slots={k} plan closes; e.g. {d}: {example}")
+            p.over.append((f"{tag} rule 4: sets left out with slots to spare", missing[:5]))
+    rnd = random.Random(k)
+
+    def one(i, day):
+        if i == 0:
+            return p.req(f"in flight plan {tag}", "POST", "/plans", OPS,
+                         json={"day": day, "slots": 1000})[0].status_code
+        if i % 3 == 0:
+            return p.req("in flight summary", "GET", "/summary", OPS)[0].status_code
+        if i % 3 == 1:
+            return p.req("in flight exposures", "GET", "/exposures", OPS, params={
+                "limit": 500, "deployment_id": f"dep{rnd.randrange(300):03d}"})[0].status_code
+        return p.req("in flight deployment", "GET", f"/deployments/dep{rnd.randrange(300):03d}",
+                     OPS)[0].status_code
+
+    for day in (4, 5, 6):                              # 50 in flight, one of them the plan
+        with cf.ThreadPoolExecutor(50) as pool:
+            codes = list(pool.map(lambda i: one(i, day), range(50)))
+        if codes[0] != 201 or set(codes[1:]) != {200}:
+            raise SystemExit(f"in flight answered {codes[:3]} {sorted(set(codes))}")
 
 
 def pages(p, **params):
@@ -309,6 +365,7 @@ def main() -> int:
     ap.add_argument("--url", required=True)
     ap.add_argument("--part", choices=("sets", "past"), required=True)
     ap.add_argument("--k", type=int, nargs="*", default=[2, 4, 6, 8, 10])
+    ap.add_argument("--chain", action="store_true", help="sets: also the deep-chain graph")
     ap.add_argument("--days", type=int, default=180, help="past: days of history (limit 180)")
     ap.add_argument("--container", help="docker container to watch for peak memory (past)")
     a = ap.parse_args()
@@ -316,6 +373,8 @@ def main() -> int:
     if a.part == "sets":
         for k in a.k:
             sets_part(p, k)
+        if a.chain:
+            sets_part(p, 10, chain=True)
     else:
         past_part(p, a.container, a.days)
     for label, worst in sorted(p.worst.items()):

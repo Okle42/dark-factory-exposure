@@ -237,6 +237,8 @@ def reference_loss(q) -> int:
 
 
 def play(url, q, oracle) -> dict:
+    """`loss` only when the play and the full audit (reads of the past included) pass;
+    `loss_played` and `plans_differ` survive an audit failure so plans can still be judged."""
     http = w.Http(url)
     entry = {}
     started = time.monotonic()
@@ -244,11 +246,12 @@ def play(url, q, oracle) -> dict:
         world = (Oracle if oracle else w.World)(q, http)
         world.mismatches = []
         world.play()
-        w.audit(world)
-        entry["loss"] = world.result.loss
         if oracle:
             entry["plans_differ"] = len(world.mismatches)
             entry["first_differences"] = world.mismatches[:2]
+        entry["loss_played"] = world.result.loss
+        w.audit(world)
+        entry["loss"] = world.result.loss
     except Exception as error:  # noqa: BLE001
         entry.update(loss=None, broke=f"{type(error).__name__}: {error}"[:400])
     entry.update(calls=http.calls, slowest_s=round(http.slowest, 3),
