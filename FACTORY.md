@@ -149,6 +149,17 @@ test that was skipped, deleted or weakened counts as a failure.
   the seats must be started where no such file is reachable, or that text must be added
   to every mandate.
 - `Effort:` is blank in all three mandates because the seats ran at the harness default.
+- Latency margin at stage 3 is thin. Under the Checker's load probe (50 requests in
+  flight, slots=1000, 2 vCPU / 3 GiB container) the slowest stage-3 request took
+  0.927 s against the spec's 1 s limit. The Builder measured the planner's choice
+  budget (the largest quarter used 33,152 of 60,000) and chose to keep it, reporting the
+  reading as within limit with little margin. On a slower judge host a quarter could
+  lose its score on time alone. `[UPDATE]` with the final stage-3/stage-4 readings.
+- Submitted run (room started 2026-12-19 22:45): the seats' working directory was
+  under `/Users/Shared/`, outside the operator's home folder; no `CLAUDE.md` or
+  `AGENTS.md` exists in that path or its parents, and the seats used a separate, empty
+  `CLAUDE_CONFIG_DIR`. The parent-folder instruction file noted above was therefore not
+  reachable in the submitted run.
 
 ## 8. Measured cost and time `[REHEARSAL]`
 
