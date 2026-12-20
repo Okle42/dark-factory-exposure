@@ -238,9 +238,10 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         for deployment_id, day, criticality, windows, _ in self.change_log:
             self.changes_by.setdefault(deployment_id, []).append([day, criticality, windows])
         self.scans_by: dict[str, tuple] = {}      # dep -> ([days], [scan_log positions])
-        for i, (deployment_id, day, _, _) in enumerate(self.scan_log):
+        for i, (deployment_id, day, _, _) in sorted(enumerate(self.scan_log),
+                                                    key=lambda row: (row[1][1], row[0])):
             days, where = self.scans_by.setdefault(deployment_id, ([], []))
-            days.append(day)
+            days.append(day)          # in (day, seq) order: a late scan sits by its day
             where.append(i)
         self.hist = None                          # see `history`
         self.hist_stamp = -1
