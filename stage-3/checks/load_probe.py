@@ -108,11 +108,14 @@ def sets_part(p: Probe, k: int, chain: bool = False) -> None:
                 "advisory_id": f"A{i:02d}-{a}", "ecosystem": "wren", "package": name(i),
                 "ranges": [{"introduced": None, "fixed": v(3 + 4 * a)}],
                 "severity": 10 + (i * 7 + a * 13) % 90, "likelihood": 0, "day": 0})[0], 201)
+    runs_of = {}
     for d in range(300):
         start = (d * 3) % len(clusters)
         pkgs, c = [], start
+        runs_of[d] = []
         while not chain and len(pkgs) + len(clusters[c % len(clusters)]) <= 30:
             pkgs += clusters[c % len(clusters)]
+            runs_of[d].append(clusters[c % len(clusters)])
             c += 1
         if chain:
             pkgs = list(range((d * 7) % 71, (d * 7) % 71 + 30))
@@ -144,6 +147,24 @@ def sets_part(p: Probe, k: int, chain: bool = False) -> None:
                   f"30-upgrade set; {len(left)} left with no upgrade: {left[:5]}")
             if left:
                 p.over.append(("chain rule 4: sets left out with slots to spare", left[:5]))
+    if not chain and 1000 in got:
+        # every running package has open exposures (base <= 1.2.0, all advisories fixed at
+        # 1.3.0 or later). A cluster a deployment runs and the plan leaves wholly unmoved can
+        # move together to 1.29.0: a K-upgrade set rule 3 allows, closing its exposures. With
+        # its K slots spare, rule 4 forbids leaving it (a partly moved cluster is impossible).
+        up = got[1000]
+        used = len({(u["package"], u["version"]) for u in up})
+        moved = {(u["deployment_id"], u["package"]) for u in up}
+        left = []
+        for d in range(300):
+            for members in runs_of[d]:
+                if not any((f"dep{d:03d}", name(i)) in moved for i in members) and \
+                        used + len(members) <= 1000:
+                    left.append((f"dep{d:03d}", name(members[0])))
+        print(f"  {tag} rule 4 (every cluster): {len(left)} unmoved clusters with a closing "
+              f"set and spare slots; e.g. {left[:3]}")
+        if left:
+            p.over.append((f"{tag} rule 4: unmoved clusters", left[:5]))
     if not chain and k in got:
         # a cluster's K-set that the slots=K plan holds is a set rule 3 allows on its own
         # (lockstep, K slots); a deployment it holds that the slots=1000 plan leaves without
