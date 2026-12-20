@@ -10,6 +10,7 @@ from __future__ import annotations
 import bisect
 import hashlib
 import hmac
+import itertools
 import json
 import re
 import threading
@@ -26,6 +27,7 @@ FORMAT = "exposure-service-export/4"
 STAGE3_FORMAT = "exposure-service-export/3"    # what the stage-3 service exported
 STAGE2_FORMAT = "exposure-service-export/2"    # what the stage-2 service exported
 STAGE1_FORMAT = "exposure-service-export/1"    # what the stage-1 service exported
+BIG = 1 << 62                                     # a span still open closes after every day
 SIGNING = b"exposure-service-export-signature"   # marks documents this service produced
 
 
@@ -237,7 +239,9 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             days, where = self.scans_by.setdefault(deployment_id, ([], []))
             days.append(day)
             where.append(i)
-        self.past_cache: dict = {}                # day -> (keys, rows) of exposures then
+        self.hist = None                          # see `history`
+        self.hist_stamp = -1
+        self.summary_past: dict = {}              # day -> GET /summary as_of that day
         self.via_past: dict = {}                  # (dep, scan position) -> via table
         self.release_count = sum(len(rows) for rows in self.releases.values())
 
@@ -439,6 +443,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         adv = self.advisories[effect["advisory_id"]]
         adv["exploited_day"] = effect.get("since", effect["day"])
         adv["flagged"] = self.seq
+        self.summary_past.clear()
 
     def apply_accept(self, effect: dict) -> None:
         self.accepts.setdefault((effect["deployment_id"], effect["advisory_id"]), []).append(
@@ -611,27 +616,31 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             self.via_past[(deployment_id, position)] = found
         return found
 
-    def past(self, day: int) -> tuple:
-        """(sorted [(dep, adv)], {(dep, adv): (eco/pkg, version, opened)}) of the exposures
-        open at the end of `day`. Days before the highest are final, so this is cached."""
-        found = self.past_cache.get(day)
-        if found is None:
-            rows = {}
-            for d, held in self.spans.items():
-                running = None
-                for a, spans in held.items():
-                    for opened, closed in spans:
-                        if opened <= day and (closed is None or day < closed):
-                            if running is None:
-                                running = self.scan_log[self.scan_at(d, day)][2]
-                            package = self.package_of(a)
-                            rows[(d, a)] = (package, running[package], opened)
-                            break
-            found = (sorted(rows), rows)
-            if len(self.past_cache) >= 8:
-                self.past_cache.pop(next(iter(self.past_cache)))
-            self.past_cache[day] = found
-        return found
+    def history(self, day: int) -> tuple:
+        """([(dep, adv, opened, closed or BIG)] of every span, sorted, and its [(dep, adv)]
+        keys), for reading the end of a `day` below the highest. Requests keep §3's order,
+        so a span opened or closed since the list was made did so on a day after every day
+        the list was made for: it is made again only for a later day."""
+        if day >= self.hist_stamp:
+            rows = sorted((d, a, opened, BIG if closed is None else closed)
+                          for d, held in self.spans.items()
+                          for a, spans in held.items() for opened, closed in spans)
+            self.hist = (rows, [(d, a) for d, a, _, _ in rows])
+            self.hist_stamp = self.highest
+        return self.hist
+
+    def past(self, day: int, start: int = 0):
+        """(dep, adv, opened) of each exposure open at the end of `day` (< highest), in
+        (dep, adv) order from position `start` of `history(day)`."""
+        rows = self.history(day)[0]
+        for i in range(start, len(rows)):
+            d, a, opened, closed = rows[i]
+            if opened <= day < closed:
+                yield d, a, opened
+
+    def running_at(self, deployment_id: str, day: int) -> dict:
+        position = self.scan_at(deployment_id, day)
+        return {} if position is None else self.scan_log[position][2]
 
     def package_of(self, advisory_id: str) -> str:
         adv = self.advisories[advisory_id]
@@ -665,8 +674,11 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 "exploited": adv["exploited_day"] is not None and adv["exploited_day"] <= day,
                 "overdue": day > due and until is None, "accepted_until": until}
 
-    def past_view(self, deployment_id: str, advisory_id: str, row: tuple, day: int) -> dict:
-        return self.record(deployment_id, advisory_id, row, day, self.via_at(deployment_id, day))
+    def past_view(self, deployment_id: str, advisory_id: str, opened: int, day: int) -> dict:
+        package = self.package_of(advisory_id)
+        return self.record(deployment_id, advisory_id,
+                           (package, self.running_at(deployment_id, day)[package], opened),
+                           day, self.via_at(deployment_id, day))
 
     def deployment_view_at(self, deployment_id: str, day: int) -> dict:
         criticality, windows = self.setting_at(deployment_id, day)
@@ -1227,33 +1239,35 @@ class Service:  # pylint: disable=too-many-public-methods
                 raise invalid("after must be <deployment_id>/<advisory_id>")
             after = (parts[0], parts[1])
         day = self.as_of(query)
-        if day is None or day == self.state.highest:
-            held = self.state.exposures
-            order = self.state.open_order()
-            package_of = lambda d, a: held[d][a][0]  # noqa: E731
-            view = self.state.exposure_view
-        else:
-            order, rows = self.state.past(day)
-            package_of = lambda d, a: rows[(d, a)][0]  # noqa: E731
-            view = lambda d, a: self.state.past_view(d, a, rows[(d, a)], day)  # noqa: E731
-        start = 0 if after is None else bisect.bisect_right(order, after)
+        state = self.state
         team = caller[5:] if role(caller) == "team" else None
-        deployments = self.state.deployments
-        if only is not None:
-            start = max(start, bisect.bisect_left(order, (only, "")))
+        if day is None or day == state.highest:
+            order = state.open_order()
+            start = 0 if after is None else bisect.bisect_right(order, after)
+            if only is not None:
+                start = max(start, bisect.bisect_left(order, (only, "")))
+            rows = ((d, a, None) for d, a in itertools.islice(order, start, None))
+            view = lambda d, a, _: state.exposure_view(d, a)  # noqa: E731
+        else:
+            keys = state.history(day)[1]
+            start = 0 if after is None else bisect.bisect_right(keys, after)
+            if only is not None:
+                start = max(start, bisect.bisect_left(keys, (only, "")))
+            rows = state.past(day, start)
+            view = lambda d, a, opened: state.past_view(d, a, opened, day)  # noqa: E731
+        deployments = state.deployments
         found, more = [], False
-        for i in range(start, len(order)):
-            deployment_id, advisory_id = order[i]
+        for deployment_id, advisory_id, opened in rows:
             if only is not None and deployment_id != only:
                 break
             if team is not None and deployments[deployment_id]["team_id"] != team:
                 continue
-            if prefix is not None and not package_of(deployment_id, advisory_id).startswith(prefix):
+            if prefix is not None and not state.package_of(advisory_id).startswith(prefix):
                 continue
             if len(found) == limit:
                 more = True
                 break
-            found.append(view(deployment_id, advisory_id))
+            found.append(view(deployment_id, advisory_id, opened))
         return 200, {"exposures": found, "has_more": more}
 
     def yank(self, request: Request):
@@ -1316,33 +1330,41 @@ class Service:  # pylint: disable=too-many-public-methods
             if state.summary_now is not None:
                 return 200, dict(state.summary_now)
             day = state.highest
-            groups = ((d, state.deployments[d]["criticality"],
-                       [(a, opened) for a, (_, _, opened) in held.items()])
-                      for d, held in state.exposures.items())
+            rows = ((d, a, opened) for d, held in state.exposures.items()
+                    for a, (_, _, opened) in held.items())
+            criticality = {d: row["criticality"] for d, row in state.deployments.items()}
         else:
-            order, rows = state.past(day)
-            by: dict[str, list] = {}
-            for d, a in order:
-                by.setdefault(d, []).append((a, rows[(d, a)][2]))
-            groups = ((d, state.setting_at(d, day)[0], held) for d, held in by.items())
+            if day in state.summary_past:
+                return 200, dict(state.summary_past[day])
+            rows = state.past(day)
+            criticality = {d: state.setting_at(d, day)[0] for d in state.deployments}
         count = overdue = exploited = risk = 0
-        severity: dict = {}
-        for deployment_id, criticality, held in groups:
-            for advisory_id, opened in held:
+        terms: dict = {}                       # advisory -> (severity, fix-by days, exploited)
+        accepts = state.accepts
+        for deployment_id, advisory_id, opened in rows:
+            term = terms.get(advisory_id)
+            if term is None:
                 adv = state.advisories[advisory_id]
-                if advisory_id not in severity:
-                    severity[advisory_id] = state.severity_on(advisory_id, day)
-                accepted = state.accepted_until(deployment_id, advisory_id, day) is not None
-                late = day > fix_by(opened, severity[advisory_id]) and not accepted
-                flagged = adv["exploited_day"] is not None and adv["exploited_day"] <= day
-                count += 1
-                overdue += late
-                exploited += flagged
-                if not accepted:
-                    risk += criticality * severity[advisory_id] * (10 if flagged else 1) * \
-                        (5 if late else 1)
+                severity = state.severity_on(advisory_id, day)
+                term = terms[advisory_id] = (
+                    severity, fix_by(0, severity),
+                    adv["exploited_day"] is not None and adv["exploited_day"] <= day)
+            severity, band, flagged = term
+            accepted = (deployment_id, advisory_id) in accepts and \
+                state.accepted_until(deployment_id, advisory_id, day) is not None
+            late = day > opened + band and not accepted
+            count += 1
+            overdue += late
+            exploited += flagged
+            if not accepted:
+                risk += criticality[deployment_id] * severity * (10 if flagged else 1) * \
+                    (5 if late else 1)
         body = {"day": day, "open_exposures": count, "overdue": overdue,
                 "exploited_open": exploited, "risk": risk}
         if day == state.highest:
             state.summary_now = dict(body)
+        else:
+            if len(state.summary_past) >= 256:
+                state.summary_past.clear()
+            state.summary_past[day] = dict(body)
         return 200, body
