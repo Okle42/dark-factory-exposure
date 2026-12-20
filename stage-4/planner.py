@@ -1,20 +1,32 @@
-"""Which upgrades go on a day's plan: the stage-4 starting policy ("A starting policy"),
-which is stage 3's with every exposure accepted on the plan's day left off the list.
+"""Which upgrades go on a day's plan (stage 4: stage 3's "Plans" and rules 3 and 4, accepted
+exposures left off, as "A starting policy" of stage 4 does).
 
-The list: each open exposure, not accepted on the plan's day, on a deployment in today's
-windows and not frozen today which
-some released, unyanked version newer than the running one would close, ranked by weight on
-the plan's day (highest first), then deployment id, then advisory id. Plans change nothing,
-so the list is built once.
+Stage 4 changes to the stage-3 choice by value (WI-14): an exposure is valued by what leaving
+it open costs until its deployment's next window (x5 once past its fix-by day), not by
+today's weight alone; a team whose two or more upgrades of the last two days show in no scan
+is taken not to carry out plans now, and its deployments are left to the policy's walks; an
+upgrade made by a plan of the last 14 days that no later scan shows may have been carried out
+and reported late (a scan may come 14 days late), so moving it again keeps UNSEEN % of its
+value.
 
-A walk takes the list in order. An exposure whose deployment and package already have an
-upgrade is passed over. Otherwise the upgrade added moves the package to the oldest closing
-version that rule 3 allows: slots counted as in stage 2 ("Plans") stay within `slots`, and
-after all of the deployment's upgrades in the plan, every requirement of or on an upgraded
-package holds (a requirement on a package the deployment does not run never holds). When a
-walk adds an upgrade, the list is walked again from its top; when it adds nothing, the first exposure on
-the list that a rule-3 set of upgrades of its deployment would close gets such a set with
-the fewest upgrades, and the walks start again. It stops when there is none.
+First, a choice by value (stage 2's choice, held to rule 3; see `choose`). Each (deployment,
+package) with an open exposure on a deployment in today's windows and not frozen today is
+valued per newer version: today's weight of the open exposures it closes, less what known
+advisories would newly weigh there. Slots go, greedily, to the option of most value still
+open: a `plain` package's best version for one deployment, or one version of a shared
+package for every deployment it is worth something to (one slot for all of them). A move
+that requirements stop on its own comes with the fewest set of upgrades that lets it hold,
+when that set's slots fit. Then every deployment of a shared package rides free on a version
+already paid for that it can take.
+
+Then the starting policy runs on what is left, so rule 4 holds: the list of open exposures,
+ranked by weight on the plan's day (highest first), then deployment id, then advisory id; a
+walk adds, for each exposure whose deployment and package have no upgrade yet, the oldest
+closing version that rule 3 allows within `slots` (a requirement on a package the
+deployment does not run never holds); when a walk adds an upgrade the list is walked again
+from its top; when it adds nothing, the first exposure on the list that a rule-3 set of
+upgrades of its deployment would close gets such a set with the fewest upgrades, and the
+walks start again. It stops when there is none.
 
 Ties the text leaves open (T1-T5, sent to the Checker): the fewest set is the first found by
 iterative deepening on its size; a branch starts from the exposure's package at each closing
@@ -35,7 +47,9 @@ set can move at all (`frozen`); a package whose requiring packages would need mo
 are left (`pinned`). Searches that found no set are remembered until the deployment's part
 of the plan changes.
 
-Budgets bound a plan's time without stopping the plan. One fewest-set search may evaluate EXACT
+The choice by value may take CHOOSE requirement evaluations, valuing pairs from the heaviest
+exposure down; past it the policy's walks finish the plan. Budgets bound a plan's time without
+stopping the plan. One fewest-set search may evaluate EXACT
 requirements, and all of a plan's EXACT_POOL; a search that reaches its budget takes the
 best set it has found, or else the first set a depth-first search finds within ANY. Only a
 deployment whose every set lies beyond ANY evaluations can be left without one.
@@ -45,11 +59,74 @@ from __future__ import annotations
 import bisect
 import heapq
 
-from rules import parse
+from rules import fix_by, parse
+
+UNSEEN = 58             # % of an upgrade's value kept while the plan that made it is unseen
+
+
+def stalled(state, day: int) -> set:
+    """Teams whose upgrades planned in the last two days (two or more) were none carried out:
+    the scans since show none of them, so the team is likely not carrying out plans now."""
+    planned: dict = {}
+    for back in (1, 2):
+        plan_ = state.plans.get(day - back)
+        if plan_ is None:
+            continue
+        for u in plan_["upgrades"]:
+            row = state.deployments[u["deployment_id"]]
+            package = f"{u['ecosystem']}/{u['package']}"
+            running = row["packages"].get(package)
+            done = running is not None and \
+                parse(u["ecosystem"], running) >= parse(u["ecosystem"], u["version"])
+            seen = planned.setdefault(row["team_id"], [0, 0])
+            seen[0] += 1
+            seen[1] += done
+    return {team for team, (n, done) in planned.items() if n >= 2 and not done}
+
+
+def unseen(state, day: int) -> set:
+    """(deployment, package) upgraded by a plan of the last 14 days with no scan of the
+    deployment dated after that plan: carried out and reported late, or failed."""
+    found = set()
+    for back in range(1, 15):
+        plan_ = state.plans.get(day - back)
+        if plan_ is None:
+            continue
+        for u in plan_["upgrades"]:
+            last = state.deployments[u["deployment_id"]]["last_scan_day"]
+            if last is None or last <= day - back:
+                found.add((u["deployment_id"], f"{u['ecosystem']}/{u['package']}"))
+    return found
+
+
+def gap(state, deployment_id: str, day: int) -> int:
+    """Days from `day` to the deployment's next window day on which it is not frozen."""
+    windows = state.deployments[deployment_id]["windows"]
+    for t in range(1, 60):
+        if (day + t) % 7 in windows and not state.frozen(deployment_id, day + t):
+            return t
+    return 60
+
+
+def ahead(state, deployment_id: str, advisory_id: str, day: int) -> int:
+    """What leaving the exposure open costs: its weight summed over the days until the
+    deployment's next window, x5 from the day after its fix-by day."""
+    horizon = gap(state, deployment_id, day)
+    w = state.weight(deployment_id, advisory_id, day)
+    if w == 0:
+        return 0
+    opened = state.exposures[deployment_id][advisory_id][2]
+    due = fix_by(opened, state.severity_on(advisory_id, day))
+    if day > due:
+        return w * horizon
+    late = max(0, day + horizon - 1 - due)
+    return w * (horizon - late) + 5 * w * late
+
 
 EXACT = 20_000          # requirement evaluations one fewest-set search may take
 EXACT_POOL = 200_000    # ... all the fewest-set searches of one plan may take together
 ANY = 5_000             # ... one search for any set may take (see "Cost" above)
+CHOOSE = 60_000         # ... the choice by value may take, before the policy's walks finish
 
 
 class OutOfWork(Exception):
@@ -226,6 +303,26 @@ class Day:  # pylint: disable=too-many-instance-attributes
         first = 1 if package.startswith("plain/") or package not in self.group_keys else 0
         return self.used + first + self.pinned(deployment_id, package) > self.slots or \
             self.frozen(deployment_id, package)
+
+    def allows(self, deployment_id: str, package: str, key) -> bool:
+        """Whether rule 3 lets `package` move to `key` alone, with the deployment's plan."""
+        running = self.runs(deployment_id)
+        planned = self.moved.get(deployment_id, {})
+        if package in planned:
+            return False
+        reqs = self.needs(package, key)
+        self.spend(len(reqs) + 1)
+        for dep, low, high in reqs:
+            if not holds(planned.get(dep, running.get(dep)), low, high):
+                return False
+        for user, low, high in self.users[deployment_id].get(package, ()):
+            if user not in planned and not holds(key, low, high):
+                return False
+        for user, at in planned.items():
+            for dep, low, high in self.needs(user, at):
+                if dep == package and not holds(key, low, high):
+                    return False
+        return True
 
     def cost(self, package: str, key, extra) -> int:
         """Slots `package` moving to `key` adds, given the plan and `extra` groups."""
@@ -477,8 +574,164 @@ def plan(state, day: int, slots: int) -> list[dict]:
                                advisory_id, package, found[1][start:], tuple(found[0][start:])))
     ranked.sort(key=lambda row: row[:3])
     build = Day(state, day, slots)
+    stop = build.work + CHOOSE
+    choose(build, worth_of(build, ranked, stop), stop)
     run(build, ranked)
     return build.upgrades
+
+
+def coverage(state, package: str) -> list:
+    """(key, version as released, advisories containing it) of each unyanked release of
+    `package`, oldest first; cached until the package gets a release, an advisory or a yank."""
+    versions = state.sorted_releases.get(package, [])
+    advisories = state.by_package.get(package, [])
+    yanked = state.yanked.get(package, ())
+    stamp = (len(versions), len(advisories), len(yanked),     # stage 4: amendments and
+             sum(len(state.advisories[a]["revs"]) for a in advisories) +   # withdrawals change
+             sum(state.advisories[a]["withdrawn_day"] is not None for a in advisories))  # ranges
+    cached = state.coverage_cache.get(package)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    table = [(key, v, frozenset(a for a in advisories
+                                if any(holds(key, low, high) for low, high in state.ranges[a])))
+             for key, v in versions if key not in yanked]
+    state.coverage_cache[package] = (stamp, table)
+    return table
+
+
+def worth_of(build: Day, ranked: list, stop: int) -> dict:
+    """{(deployment, package): {key: (value, version)}}: the weight today of the open
+    exposures moving there closes, less what known advisories would newly weigh. Pairs are
+    valued in the order of their heaviest exposure, until the work reaches `stop`."""
+    state = build.state
+    weights: dict = {}
+    for negative, deployment_id, advisory_id, package, _, _ in ranked:
+        weights.setdefault((deployment_id, package), {})[advisory_id] = \
+            ahead(state, deployment_id, advisory_id, build.day)
+    out = {}
+    idle = stalled(state, build.day)
+    waiting = unseen(state, build.day)
+    for (deployment_id, package), held in weights.items():
+        if state.deployments[deployment_id]["team_id"] in idle:
+            continue
+        if build.work >= stop:
+            break
+        row = state.deployments[deployment_id]
+        horizon = gap(state, deployment_id, build.day)
+        at = parse(package.split("/", 1)[0], row["packages"][package])
+        open_ids = {a for a, e in state.exposures[deployment_id].items() if e[0] == package}
+        options = {}
+        table = coverage(state, package)
+        build.spend(len(table) + 1)
+        for key, version, containing in table:
+            if not at < key:
+                continue
+            closed = set(held) - containing      # accepted ones weigh nothing today
+            if closed:
+                fresh = 0
+                for a in containing - open_ids:
+                    adv = state.advisories[a]
+                    fresh += horizon * row["criticality"] * state.severity_on(a, build.day) * \
+                        (10 if adv["exploited_day"] is not None else 1)
+                value = sum(held[a] for a in closed) - fresh
+                if (deployment_id, package) in waiting and value > 0:
+                    value = value * UNSEEN // 100    # may be carried out, reported late
+                options[key] = (value, version)
+        if options:
+            out[(deployment_id, package)] = options
+    return out
+
+
+def best(options: dict) -> tuple:
+    """(value, key, version) of the most valuable option, the newest on a tie."""
+    found = None
+    for key, (value, version) in options.items():
+        if found is None or value > found[0] or (value == found[0] and found[1] < key):
+            found = (value, key, version)
+    return found
+
+
+def choose(build: Day, values: dict, stop: int) -> None:  # pylint: disable=too-many-locals,too-many-branches
+    """Stage 2's choice (most value per slot, one slot for a shared package's version for every
+    deployment it is worth something to), each upgrade held to rule 3: one that requirements
+    stop on its own is added with the fewest set that lets it, when its slots fit."""
+    members: dict[str, list] = {}
+    for deployment_id, package in values:
+        members.setdefault(package, []).append(deployment_id)
+
+    def worth(package: str, key) -> int:
+        total = 0
+        for deployment_id in members[package]:
+            if package not in build.moved.get(deployment_id, {}):
+                got = values[(deployment_id, package)].get(key)
+                if got is not None and got[0] > 0:
+                    total += got[0]
+        return total
+
+    def put(deployment_id: str, package: str, key, version) -> None:
+        """Add the move, or the fewest set that makes it hold, when it fits."""
+        if package in build.moved.get(deployment_id, {}):
+            return
+        if build.allows(deployment_id, package, key):
+            if build.used + build.cost(package, key, ()) <= build.slots:
+                build.add(deployment_id, package, key, version)
+            return
+        found = build.fewest(deployment_id, package, [(key, version)])
+        if found is None:
+            return
+        extra, groups = 0, set()
+        for p, k, _ in found:
+            if p.startswith("plain/") or ((p, k) not in build.groups and (p, k) not in groups):
+                extra += 1
+                groups.add((p, k))
+        if build.used + extra <= build.slots:
+            for p, k, v in found:
+                build.add(deployment_id, p, k, v)
+
+    heap = []
+    for (deployment_id, package), options in values.items():
+        if package.startswith("plain/"):
+            value, key, version = best(options)
+            if value > 0:
+                heap.append((-value, 0, deployment_id, package, key, version))
+    for package, deployments in members.items():
+        if package.startswith("plain/"):
+            continue
+        offered = {}
+        for deployment_id in deployments:
+            for key, (_, version) in values[(deployment_id, package)].items():
+                offered[key] = version
+        for rank, key in enumerate(sorted(offered)):
+            heap.append((-worth(package, key), 1, -rank, package, key, offered[key]))
+    heapq.heapify(heap)
+    paid: dict[str, list] = {}
+    while heap and build.used < build.slots and build.work < stop:
+        negative, kind, tie, package, key, version = heapq.heappop(heap)
+        if kind == 0:
+            put(tie, package, key, version)
+            continue
+        now = worth(package, key)
+        if now <= 0:
+            continue
+        if now != -negative:
+            heapq.heappush(heap, (-now, 1, tie, package, key, version))
+            continue
+        paid.setdefault(package, []).append((key, version))
+        for deployment_id in members[package]:
+            got = values[(deployment_id, package)].get(key)
+            if got is not None and got[0] > 0 and build.work < stop:
+                put(deployment_id, package, key, version)
+    for (deployment_id, package), options in values.items():   # free rides on paid versions
+        if package.startswith("plain/") or package in build.moved.get(deployment_id, {}) or \
+                package not in paid:
+            continue
+        free = sorted(((options[k][0], k, v) for k, v in paid.get(package, ()) if k in options),
+                      reverse=True)
+        for value, key, version in free:
+            if value > 0 and (package, key) in build.groups and \
+                    build.allows(deployment_id, package, key):
+                build.add(deployment_id, package, key, version)
+                break
 
 
 def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
@@ -494,7 +747,7 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
         for reqs in releases.values():
             for dep, _ in reqs:
                 wanted_by.setdefault(dep, set()).add(package)
-    done: set = set()                          # (deployment, package) upgraded
+    done: set = {(d, p) for d, moved in build.moved.items() for p in moved}
     pending = list(range(len(ranked)))         # heap of positions a walk must look at
     queued = set(pending)
     touch: dict[str, int] = {}                 # deployment -> changes that may enable a set
