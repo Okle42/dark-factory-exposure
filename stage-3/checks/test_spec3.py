@@ -636,3 +636,24 @@ def test_wi10_replayed_scan_and_plan_answers_are_the_first_ones():
     if CONTAINER:
         restart()
         same()
+
+
+def test_wi10_current_summary_follows_every_accepted_request():
+    rel("libz", "1.0.0")
+    adv("A1", "libz", sev=95)                         # fix_by 7
+    scan("d1", [("libz", "1.0.0")])
+    assert ok(get("/summary"), 200)["overdue"] == 0
+    plan(8, 5)                                        # a plan alone moves the highest day
+    s = ok(get("/summary"), 200)
+    assert (s["day"], s["overdue"], s["risk"]) == (8, 1, 2 * 95 * 5)
+    ok(post("/advisories/A1/exploited", {"day": 9}, FEED), 200)
+    s = ok(get("/summary"), 200)
+    assert (s["day"], s["exploited_open"], s["risk"]) == (9, 1, 2 * 95 * 50)
+    ok(post("/deployments/d1/changes", {"day": 9, "criticality": 4}, OPS), 200)
+    assert ok(get("/summary"), 200)["risk"] == 4 * 95 * 50
+    assert ok(get("/summary", as_of=9), 200) == ok(get("/summary"), 200)
+    doc = C.get("/_test/export").json()
+    assert C.post("/_test/reset", json=fleet()).status_code == 204
+    assert ok(get("/summary"), 200)["open_exposures"] == 0
+    assert C.post("/_test/import", json=doc).status_code == 204
+    assert ok(get("/summary"), 200)["risk"] == 4 * 95 * 50
