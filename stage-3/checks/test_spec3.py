@@ -575,3 +575,64 @@ def test_wi10_as_of_survives_export_import_and_sigkill():
                  [ok(get("/summary", as_of=d), 200) for d in range(13)],
                  [ok(get("/deployments/d1", as_of=d), 200) for d in range(13)])
         assert again == before
+
+
+def test_wi10_end_of_day_with_several_requests_on_one_day():
+    rel("libz", "1.0.0")
+    rel("libz", "1.1.0")
+    rel("libz", "1.2.0")
+    rel("app", "1.0.0", R("libz", "1.0.0"))
+    adv("A1", "libz", [{"introduced": None, "fixed": "1.2.0"}], sev=95)
+    adv("A2", "libz", [{"introduced": None, "fixed": "1.1.0"}], sev=50)
+    scan("d1", [("libz", "1.0.0")], day=1)
+    scan("d1", [("libz", "1.1.0"), ("app", "1.0.0")], day=1)      # same day: A2 closes
+    scan("d2", [("libz", "1.0.0")], day=2)
+    scan("d2", [("libz", "1.2.0")], day=2)                        # opens and closes on day 2
+    ok(post("/deployments/d1/changes", {"day": 2, "criticality": 1}, OPS), 200)
+    ok(post("/deployments/d1/changes", {"day": 2, "criticality": 4}, OPS), 200)
+    scan("d3", [("libz", "1.0.0")], day=3)
+    assert rows(as_of=0) == []
+    assert rows(as_of=1) == [("d1", "A1", "1.1.0", ["app"], False, False)]
+    assert rows(as_of=2) == [("d1", "A1", "1.1.0", ["app"], False, False)]
+    assert ok(get("/summary", as_of=2), 200)["risk"] == 4 * 95
+    d = ok(get("/deployments/d1", as_of=1), 200)["deployment"]
+    assert [(p["package"], p["version"]) for p in d["packages"]] == \
+        [("app", "1.0.0"), ("libz", "1.1.0")] and d["last_scan_day"] == 1
+    assert ok(get("/deployments/d1", as_of=2), 200)["deployment"]["criticality"] == 4
+
+
+def test_wi10_paging_with_as_of():
+    history()
+    first = ok(get("/exposures", as_of=12, limit=1), 200)
+    e = first["exposures"][0]
+    rest = ok(get("/exposures", as_of=12, limit=1,
+                  after=f"{e['deployment_id']}/{e['advisory_id']}"), 200)
+    assert [x["deployment_id"] for x in first["exposures"] + rest["exposures"]] == ["d1", "d2"]
+    assert rest["has_more"] is False
+    assert code(get("/exposures", as_of="x", limit="x")) == (422, "validation_failed")
+
+
+def test_wi10_replayed_scan_and_plan_answers_are_the_first_ones():
+    spec_fleet()
+    rel("libz", "1.1.0")
+    adv("A1", "libz", [{"introduced": None, "fixed": "1.1.0"}])
+    body = {"day": 0, "packages": [{"ecosystem": "wren", "package": "libz", "version": "1.0.0"}]}
+    first = post("/deployments/d2/scans", body, SCANNER, key="sk")
+    pl = post("/plans", {"day": 0, "slots": 5}, OPS, key="pk")
+    ok(post("/deployments/d2/changes", {"day": 1, "criticality": 5, "windows": [2]}, OPS), 200)
+    scan("d2", [("libz", "1.1.0")], day=1)
+    rel("libz", "1.2.0", day=2)
+
+    def same():
+        again = post("/deployments/d2/scans", body, SCANNER, key="sk")
+        assert (again.status_code, again.json()) == (first.status_code, first.json())
+        again = post("/plans", {"day": 0, "slots": 5}, OPS, key="pk")
+        assert (again.status_code, again.json()) == (pl.status_code, pl.json())
+    same()
+    doc = C.get("/_test/export").json()
+    assert C.post("/_test/reset", json=fleet()).status_code == 204
+    assert C.post("/_test/import", json=doc).status_code == 204
+    same()
+    if CONTAINER:
+        restart()
+        same()
