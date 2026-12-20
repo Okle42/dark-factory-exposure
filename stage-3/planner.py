@@ -24,12 +24,19 @@ each naming the release as it was released.
 
 Cost. Re-walks are exact but incremental: an exposure a walk passed over can only become
 addable once its deployment moves a package its own is tied to by a requirement, so only
-those exposures are looked at again (see `changed`), lowest position first. The set search is a branch-and-bound depth-first search
-that returns the same set as the iterative deepening above; a branch dies as soon as a
-requirement between two packages that can no longer move is broken. Searches that found no
-set are remembered until the deployment's part of the plan changes. Every requirement the
-planner evaluates counts against WORK; a plan that reaches it stops adding and keeps what it
-has, so a plan's time stays bounded whatever the requirements look like.
+those exposures are looked at again (see `changed`), lowest position first. The set search is a
+branch-and-bound depth-first search that returns the same set as the iterative deepening
+above. It cuts only branches that cannot hold a set (fewer) than the best found: a requirement
+broken between two packages that can no longer move; a package that must move (a broken
+requirement ties it to one that cannot) for which no slot or no size is left; a package no
+set can move at all (`frozen`); a package whose requiring packages would need more slots than
+are left (`pinned`). Searches that found no set are remembered until the deployment's part
+of the plan changes.
+
+Budgets bound a plan's time without stopping the plan. One fewest-set search may evaluate EXACT
+requirements, and all of a plan's EXACT_POOL; a search that reaches its budget takes the
+best set it has found, or else the first set a depth-first search finds within ANY. Only a
+deployment whose every set lies beyond ANY evaluations can be left without one.
 """
 from __future__ import annotations
 
@@ -38,15 +45,22 @@ import heapq
 
 from rules import parse
 
-WORK = 300_000          # requirement evaluations per plan (see "Cost" above)
+EXACT = 20_000          # requirement evaluations one fewest-set search may take
+EXACT_POOL = 200_000    # ... all the fewest-set searches of one plan may take together
+ANY = 5_000             # ... one search for any set may take (see "Cost" above)
 
 
 class OutOfWork(Exception):
-    """The plan reached WORK."""
+    """A search reached its budget."""
 
 
 def holds(v, low, high) -> bool:
     return v is not None and (low is None or not v < low) and (high is None or v < high)
+
+
+def breaking(lows: list, highs: list, key) -> int:
+    """How many of the ranges whose sorted lows and highs these are `key` is outside."""
+    return len(lows) - bisect.bisect_right(lows, key) + bisect.bisect_right(highs, key)
 
 
 class Day:  # pylint: disable=too-many-instance-attributes
@@ -56,6 +70,8 @@ class Day:  # pylint: disable=too-many-instance-attributes
         self.state, self.day, self.slots = state, day, slots
         self.used = 0
         self.work = 0
+        self.stop = float("inf")               # work at which the running search gives up
+        self.exact_spent = 0
         self.groups: set = set()               # (package, key) of shared slots taken
         self.group_keys: dict[str, set] = {}   # package -> keys of its shared slots
         self.moved: dict[str, dict] = {}       # deployment -> {package: key}
@@ -63,10 +79,14 @@ class Day:  # pylint: disable=too-many-instance-attributes
         self.running: dict[str, dict] = {}     # deployment -> {package: key}
         self.users: dict[str, dict] = {}       # deployment -> {package: [(user, low, high)]}
         self.newer_cache: dict = {}
+        self.no_start: dict = {}               # (deployment, package, key) -> planned moves
+        self.pinned_cache: dict = {}
+        self.breaks_cache: dict = {}
+        self.frozen_cache: dict = {}           # (deployment, planned moves) -> {package: bool}
 
     def spend(self, n: int) -> None:
         self.work += n
-        if self.work > WORK:
+        if self.work > self.stop:
             raise OutOfWork
 
     # -- what the deployment runs, and requirements --
@@ -97,29 +117,113 @@ class Day:  # pylint: disable=too-many-instance-attributes
             self.newer_cache[(package, at)] = found
         return found
 
-    def broken(self, deployment_id: str, moves: dict, fixed):
-        """The first requirement of or on a moved package that does not hold once `moves`
+    def broken(self, deployment_id: str, moves: dict, fresh: dict,
+               planned_users: dict) -> list:
+        """Every requirement of or on a moved package that does not hold once `moves`
         ({package: key}, the deployment's planned moves included) are carried out, as
-        (requiring package, required package, low, high), or None; "dead" when a broken one
-        joins two packages for which `fixed` is true (no move can mend it)."""
+        [(requiring package, required package, low, high)]. The planned moves already hold
+        every requirement among themselves and with what runs (rule 3), so only requirements
+        of or on `fresh`, the moves beyond them, can break; `planned_users` maps a package to
+        the planned packages whose new release requires it."""
         running = self.runs(deployment_id)
         users = self.users[deployment_id]
-        look = set(moves)
-        for p in moves:
+        look = set(fresh)
+        for p in fresh:
             look.update(u for u, _, _ in users.get(p, ()))
-        first = None
-        for p in sorted(look):
-            reqs = self.needs(p, moves[p]) if p in moves else \
-                [r for r in self.needs(p, running[p]) if r[0] in moves]
+            look.update(planned_users.get(p, ()))
+        found = []
+        for p in look:
+            if p in fresh:
+                reqs = self.needs(p, moves[p])
+            else:
+                reqs = [r for r in self.needs(p, moves.get(p, running[p])) if r[0] in fresh]
             self.spend(len(reqs) + 1)
-            for dep, low, high in reqs:
-                there = moves.get(dep, running.get(dep))
-                if not holds(there, low, high):
-                    if fixed(p) and (dep not in running or fixed(dep)):
-                        return "dead"
-                    if first is None:
-                        first = (p, dep, low, high)
-        return first
+            found += [(p, dep, low, high) for dep, low, high in reqs
+                      if not holds(moves.get(dep, running.get(dep)), low, high)]
+        return found
+
+    def bounds(self, users: list) -> tuple:
+        """The sorted lows and highs of what `users` [(user, low, high)] accept: a version
+        below a low or at a high breaks one requirement each."""
+        self.spend(len(users) + 1)
+        return (sorted(low for _, low, _ in users if low is not None),
+                sorted(high for _, _, high in users if high is not None))
+
+    def breaks(self, deployment_id: str, package: str) -> tuple:
+        """`bounds` of the requirements on `package` of the deployment's packages that run
+        their running release, for `breaking`."""
+        planned = self.moved.get(deployment_id, {})
+        seal = (deployment_id, package, len(planned))
+        found = self.breaks_cache.get(seal)
+        if found is None:
+            found = self.breaks_cache[seal] = self.bounds(
+                [r for r in self.users[deployment_id].get(package, ()) if r[0] not in planned])
+        return found
+
+    def pinned(self, deployment_id: str, package: str) -> int:
+        """The fewest slots a set moving `package` needs for the packages that require it:
+        over its newer versions, the fewest requiring packages a version breaks a
+        requirement of, counting only those that cannot share a slot already taken. Each of
+        them has to move too, as `package` cannot go back."""
+        planned = self.moved.get(deployment_id, {})
+        seal = (deployment_id, package, len(planned), len(self.groups))
+        found = self.pinned_cache.get(seal)
+        if found is None:
+            users = [(u, low, high) for u, low, high in self.users[deployment_id].get(package, ())
+                     if u not in planned and (u.startswith("plain/") or u not in self.group_keys)]
+            found = 0
+            if users:
+                running = self.runs(deployment_id)
+                lows, highs = self.bounds(users)
+                keys = [k for k, _ in self.newer(package, running[package])]
+                # the count only drops where a low is reached: the fewest is at the oldest
+                # version or at the oldest version reaching some low
+                found = min((breaking(lows, highs, keys[i]) for i in
+                             {0, *(bisect.bisect_left(keys, low) for low in lows)}
+                             if i < len(keys)), default=0)
+            self.pinned_cache[seal] = found
+        return found
+
+    def frozen(self, deployment_id: str, package: str) -> bool:
+        """True when no rule-3 set of the deployment can move `package`: every newer
+        version of it requires something the deployment does not run, or a version a planned
+        or frozen package is not at. (A package still being decided counts as movable.)"""
+        planned = self.moved.get(deployment_id, {})
+        known = self.frozen_cache.get((deployment_id, len(planned)))
+        if known is None:
+            known = self.frozen_cache[(deployment_id, len(planned))] = {}
+        found = known.get(package)
+        if found is None:
+            known[package] = False             # while deciding: movable, which is safe
+            running = self.runs(deployment_id)
+            found = package not in planned and package in running
+            if found:
+                releases = self.state.requires.get(package, {})
+                for key, _ in self.newer(package, running[package]):
+                    reqs = releases.get(key, ())
+                    self.spend(len(reqs) + 1)
+                    for dep, (low, high) in reqs:
+                        if dep not in running:
+                            break
+                        stays = known.get(dep)
+                        if stays is None:
+                            stays = self.frozen(deployment_id, dep)
+                        if (stays or dep in planned) and \
+                                not holds(planned.get(dep, running[dep]), low, high):
+                            break
+                    else:
+                        found = False          # this version can move, as far as we know
+                        break
+            known[package] = found
+        return found
+
+    def stuck(self, deployment_id: str, package: str) -> bool:
+        """True when no rule-3 set moving `package` fits, whatever version it closes with:
+        it cannot move, or the packages requiring it need more slots than are left. Taking
+        more slots never undoes this (a shared slot saves no more than it takes)."""
+        first = 1 if package.startswith("plain/") or package not in self.group_keys else 0
+        return self.used + first + self.pinned(deployment_id, package) > self.slots or \
+            self.frozen(deployment_id, package)
 
     def cost(self, package: str, key, extra) -> int:
         """Slots `package` moving to `key` adds, given the plan and `extra` groups."""
@@ -173,26 +277,103 @@ class Day:  # pylint: disable=too-many-instance-attributes
         return None
 
     def fewest(self, deployment_id: str, package: str, closing: list):
-        """The fewest-upgrade rule-3 set moving `package` to one of `closing` (T4), as
-        [(package, key, version)], or None."""
+        """A rule-3 set moving `package` to one of `closing`, as [(package, key, version)],
+        or None. Within EXACT (and EXACT_POOL) it is the fewest-upgrade set of T4; a search
+        that reaches its budget takes the best set it found, else any set a depth-first search
+        finds first within ANY."""
         if self.used >= self.slots:            # only shared slots already taken are free
             taken = self.group_keys.get(package)
             if package.startswith("plain/") or not taken or \
                     not any(k in taken for k, _ in closing):
                 return None
+        if self.stuck(deployment_id, package):
+            return None
+        if self.exact_spent < EXACT_POOL:
+            start = self.work
+            self.stop = start + min(EXACT, EXACT_POOL - self.exact_spent)
+            best: list = [None]
+            try:
+                return self.search_sets(deployment_id, package, closing, best, True)
+            except OutOfWork:
+                if best[0] is not None:
+                    return best[0][1]
+            finally:
+                self.exact_spent += self.work - start
+                self.stop = float("inf")
+        self.stop = self.work + ANY
+        try:
+            return self.search_sets(deployment_id, package, closing, [None], False)
+        except OutOfWork:
+            return None
+        finally:
+            self.stop = float("inf")
+
+    def search_sets(self, deployment_id: str, package: str, closing: list, best: list,
+                    exact: bool):  # pylint: disable=too-many-arguments,too-many-locals
+        """With `exact`, the fewest set of T4; without, the first set found. `best[0]` holds
+        (size, [(package, key, version)]) of the best set found so far."""
         planned = self.moved.get(deployment_id, {})
         running = self.runs(deployment_id)
+        planned_users: dict = {}
+        for p, key in planned.items():
+            for dep, _, _ in self.needs(p, key):
+                planned_users.setdefault(dep, []).append(p)
         names: dict = {}
-        best: list = [None]                    # [(size, [(package, key)])]
         failed: dict = {}                      # frozenset(chosen) -> most room it failed with
 
         def options(p: str, low=None, high=None, wanted=False) -> list:
-            if p in planned or p not in running:
+            if p in planned or p not in running or self.frozen(deployment_id, p):
                 return []
             return [(k, v) for k, v in self.newer(p, running[p])
                     if not wanted or holds(k, low, high)]
 
-        def search(chosen: dict, groups: frozenset, used: int):
+        users = self.users[deployment_id]
+
+        self.frozen(deployment_id, package)
+        known = self.frozen_cache[(deployment_id, len(planned))]   # package -> frozen
+
+        def fixed(p: str, moves: dict) -> bool:
+            stays = known.get(p)
+            if stays is None:
+                stays = self.frozen(deployment_id, p)
+            return stays or p in moves or p not in running
+
+        def grow(edges: list, p: str, key, moves: dict, chosen: dict):
+            """`edges` (the broken requirements) once `p`, already in `moves`, moves to `key`;
+            None when one of them joins two packages that cannot move (a dead branch). Only
+            requirements of or on `p` change."""
+            reqs = self.needs(p, key)
+            mine = users.get(p, ())
+            self.spend(len(reqs) + len(mine) + 1)
+            found = [e for e in edges if e[0] != p and e[1] != p]
+            for d, rlow, rhigh in reqs:
+                if not holds(moves.get(d, running.get(d)), rlow, rhigh):
+                    if d in moves or d not in running or self.frozen(deployment_id, d):
+                        return None
+                    found.append((p, d, rlow, rhigh))
+            for user, rlow, rhigh in mine:
+                if user not in moves and not holds(key, rlow, rhigh):
+                    if self.frozen(deployment_id, user):
+                        return None
+                    found.append((user, p, rlow, rhigh))
+            for user in [*chosen, *planned_users.get(p, ())]:
+                if user != p:
+                    for d, rlow, rhigh in self.needs(user, moves[user]):
+                        if d == p and not holds(key, rlow, rhigh):
+                            return None
+            return found
+
+        def first(edges: list, moves: dict):
+            """The first broken requirement: packages in package order, each release's
+            requirements as listed."""
+            holder = min(e[0] for e in edges)
+            mine = {e[1:] for e in edges if e[0] == holder}
+            for req in self.needs(holder, moves.get(holder, running[holder])):
+                if req in mine:
+                    return (holder, *req)
+            raise AssertionError("a broken requirement is not listed")
+
+        def search(chosen: dict, groups: frozenset, used: int, edges: list):
             limit = None if best[0] is None else best[0][0] - 1 - len(chosen)
             if limit is not None and limit < 0:
                 return
@@ -201,18 +382,32 @@ class Day:  # pylint: disable=too-many-instance-attributes
             if failed.get(seal, -1) >= room:
                 return
             moves = {**planned, **chosen}
-            problem = self.broken(deployment_id, moves,
-                                  lambda p: p in moves or p not in running)
-            if problem == "dead":
+            forced: set = set()
+            stuck = {p: fixed(p, moves) for p in {p for e in edges for p in e[:2]}}
+            for holder, dep, _, _ in edges:
+                if stuck[holder]:
+                    if stuck[dep]:
+                        failed[seal] = 10 ** 6
+                        return
+                    forced.add(dep)
+                elif stuck[dep]:
+                    forced.add(holder)
+            sharing = {g[0] for g in groups}
+            if used + sum(                     # each forced package still needs a move
+                    1 for p in forced if p.startswith("plain/") or not
+                    (p in self.group_keys or p in sharing)) > self.slots:
                 failed[seal] = 10 ** 6
                 return
-            if problem is None:
+            if limit is not None and len(forced) > limit:
+                failed[seal] = max(failed.get(seal, -1), room)
+                return
+            if not edges:
                 if best[0] is None or len(chosen) < best[0][0]:
-                    best[0] = (len(chosen), list(chosen.items()))
+                    best[0] = (len(chosen), [(p, k, names[(p, k)]) for p, k in chosen.items()])
                 return
             if limit == 0:
                 return
-            holder, dep, low, high = problem
+            holder, dep, low, high = first(edges, moves)
             tries = [] if dep in chosen else \
                 [(dep, kv) for kv in options(dep, low, high, wanted=True)]
             if holder not in chosen:
@@ -221,26 +416,37 @@ class Day:  # pylint: disable=too-many-instance-attributes
                 add = self.cost(p, k, groups)
                 if used + add > self.slots:
                     continue
+                after = {**chosen, p: k}
+                grown = grow(edges, p, k, {**moves, p: k}, after)
+                if grown is None:
+                    continue
                 names[(p, k)] = v
-                search({**chosen, p: k}, groups | ({(p, k)} if add and
-                       not p.startswith("plain/") else frozenset()), used + add)
+                search(after, groups | ({(p, k)} if add and
+                       not p.startswith("plain/") else frozenset()), used + add, grown)
+                if not exact and best[0] is not None:
+                    return
             room_now = None if best[0] is None else best[0][0] - 1 - len(chosen)
             failed[seal] = max(failed.get(seal, -1), 10 ** 6 if room_now is None else room)
 
+        lows, highs = self.breaks(deployment_id, package)
         for key, version in closing:
             add = self.cost(package, key, ())
-            if self.used + add > self.slots:
+            if self.used + add > self.slots or \
+                    self.no_start.get((deployment_id, package, key)) == len(planned):
                 continue
+            if best[0] is not None and 1 + breaking(lows, highs, key) >= best[0][0]:
+                continue                       # each package it breaks moves too: no fewer
             names[(package, key)] = version
             groups = frozenset({(package, key)}) if add and not package.startswith("plain/") \
                 else frozenset()
-            search({package: key}, groups, self.used + add)
-            if best[0] is not None and best[0][0] == 1:
+            search({package: key}, groups, self.used + add,
+                   self.broken(deployment_id, {**planned, package: key}, {package: key},
+                               planned_users))
+            if best[0] is None:                # no set starts here while the plan of the
+                self.no_start[(deployment_id, package, key)] = len(planned)  # deployment stays
+            if best[0] is not None and (best[0][0] == 1 or not exact):
                 break
-        if best[0] is None:
-            return None
-        moves = best[0][1]                     # the exposure's package first, then as found
-        return [(p, k, names[(p, k)]) for p, k in moves]
+        return None if best[0] is None else best[0][1]   # the exposure's package first
 
 
 def plan(state, day: int, slots: int) -> list[dict]:
@@ -261,16 +467,13 @@ def plan(state, day: int, slots: int) -> list[dict]:
                                                        for low, high in ranges)]
                 found = outside[advisory_id] = ([k for k, _ in rows], rows)
             at = parse(package.split("/", 1)[0], running)
-            closing = found[1][bisect.bisect_right(found[0], at):]
-            if closing:
+            start = bisect.bisect_right(found[0], at)
+            if start < len(found[0]):
                 ranked.append((-state.weight(deployment_id, advisory_id, day), deployment_id,
-                               advisory_id, package, closing))
+                               advisory_id, package, found[1][start:], tuple(found[0][start:])))
     ranked.sort(key=lambda row: row[:3])
     build = Day(state, day, slots)
-    try:
-        run(build, ranked)
-    except OutOfWork:
-        pass
+    run(build, ranked)
     return build.upgrades
 
 
@@ -281,7 +484,7 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
     for i, row in enumerate(ranked):
         by_pair.setdefault((row[1], row[3]), []).append(i)
         by_deployment.setdefault(row[1], []).append(i)
-    seals = [(d, p, tuple(k for k, _ in closing)) for _, d, _, p, closing in ranked]
+    seals = [(d, p, keys) for _, d, _, p, _, keys in ranked]
     wanted_by: dict[str, set] = {}             # package -> packages some release requires it of
     for package, releases in build.state.requires.items():
         for reqs in releases.values():
@@ -292,8 +495,16 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
     queued = set(pending)
     touch: dict[str, int] = {}                 # deployment -> changes that may enable a set
     no_set: dict = {}                          # (deployment, package, closing) -> touch
+    stuck: dict = {}                           # (deployment, package) -> touch
     set_pending = list(range(len(ranked)))     # heap of positions the set step must look at
     set_queued = set(set_pending)
+
+    def recheck(deployment_id: str) -> None:
+        """The deployment's part of the plan changed: its exposures may now have a set."""
+        for i in by_deployment.get(deployment_id, ()):
+            if i not in set_queued:
+                set_queued.add(i)
+                heapq.heappush(set_pending, i)
 
     def changed(deployment_id: str, package: str, key) -> None:
         """Mark what moving `package` to `key` on `deployment_id` may have made addable.
@@ -302,10 +513,6 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
         one some release of its own package has on it. A new shared slot never makes one
         addable: it is only taken while slots remain, and it saves no more than it uses."""
         touch[deployment_id] = touch.get(deployment_id, 0) + 1
-        for i in by_deployment.get(deployment_id, ()):
-            if i not in set_queued:
-                set_queued.add(i)
-                heapq.heappush(set_pending, i)
         running = build.runs(deployment_id)
         tied = set(wanted_by.get(package, ()))
         tied.update(dep for dep, _, _ in build.needs(package, running[package]))
@@ -322,7 +529,7 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
         while pending:                         # walks: the first addable exposure, again
             i = heapq.heappop(pending)
             queued.discard(i)
-            _, deployment_id, _, package, closing = ranked[i]
+            _, deployment_id, _, package, closing, _ = ranked[i]
             if (deployment_id, package) in done:
                 continue
             found = build.single(deployment_id, package, closing)
@@ -332,14 +539,19 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
             build.add(deployment_id, package, key, version)
             done.add((deployment_id, package))
             changed(deployment_id, package, key)
+            recheck(deployment_id)
         while set_pending:                     # set step: the first exposure with a set
             i = heapq.heappop(set_pending)
             set_queued.discard(i)
-            _, deployment_id, _, package, closing = ranked[i]
+            _, deployment_id, _, package, closing, _ = ranked[i]
             if (deployment_id, package) in done:
                 continue
             seal = seals[i]
-            if no_set.get(seal) == touch.get(deployment_id, 0):
+            now = touch.get(deployment_id, 0)
+            if no_set.get(seal) == now or stuck.get((deployment_id, package)) == now:
+                continue
+            if build.stuck(deployment_id, package):
+                stuck[(deployment_id, package)] = now
                 continue
             found = build.fewest(deployment_id, package, closing)
             if found is None:
@@ -349,6 +561,7 @@ def run(build: Day, ranked: list) -> None:  # pylint: disable=too-many-locals
                 build.add(deployment_id, p, key, version)
                 done.add((deployment_id, p))
                 changed(deployment_id, p, key)
+            recheck(deployment_id)
             break
         else:
             return

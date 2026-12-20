@@ -199,6 +199,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
     def index(self) -> None:
         """Rebuild derived indexes from the primary data."""
         self.released: dict[str, dict] = {}       # eco/package -> version key -> as released
+        self.summary_now = None                   # GET /summary of the current day, until a change
         self.requires: dict[str, dict] = {}       # eco/package -> version key -> [(eco/pkg, range)]
         self.sorted_releases: dict[str, list] = {}  # eco/package -> [(key, as released)]
         for package, rows in self.releases.items():
@@ -336,6 +337,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
 
     # -- effects --
     def apply(self, effect: dict) -> None:
+        self.summary_now = None
         getattr(self, f"apply_{effect['t']}")(effect)
         self.highest = max(self.highest, effect["day"])
 
@@ -1135,6 +1137,8 @@ class Service:  # pylint: disable=too-many-public-methods
         state = self.state
         day = self.as_of(query)
         if day is None or day == state.highest:
+            if state.summary_now is not None:
+                return 200, dict(state.summary_now)
             day = state.highest
             groups = ((d, state.deployments[d]["criticality"],
                        [(a, opened) for a, (_, _, opened) in held.items()])
@@ -1156,5 +1160,8 @@ class Service:  # pylint: disable=too-many-public-methods
                 exploited += flagged
                 risk += criticality * adv["severity"] * \
                     (10 if flagged and adv["exploited_day"] <= day else 1) * (5 if late else 1)
-        return 200, {"day": day, "open_exposures": count, "overdue": overdue,
-                     "exploited_open": exploited, "risk": risk}
+        body = {"day": day, "open_exposures": count, "overdue": overdue,
+                "exploited_open": exploited, "risk": risk}
+        if day == state.highest:
+            state.summary_now = dict(body)
+        return 200, body
