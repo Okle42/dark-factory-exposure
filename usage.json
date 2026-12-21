@@ -1,0 +1,15 @@
+{
+  "workspace": "/Users/Shared/DarkFactoryFinal-20261219-2227",
+  "sessions": 3,
+  "models": {
+    "claude-opus-5-5": {
+      "input": 2726,
+      "cache_write": 5600127,
+      "cache_read": 247133499,
+      "output": 1037623,
+      "first": "2026-12-19T14:38:14.226Z",
+      "last": "2026-12-20T14:48:22.495Z",
+      "sessions": 3
+    }
+  }
+}
