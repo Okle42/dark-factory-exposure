@@ -54,7 +54,8 @@ Run from a fresh clone with
 | 4 | 6 / 6 | `dc059abe16a53653a4063ecd4a790b9b236acf8e` |
 
 The harness prints "highest contiguous stage: 4, claimed stage: 4". The shipped checks
-are a subset of the judged ones (3–9% of each stage's suite, by the Planner's count);
+are a subset of the judged ones (3–9% of the graded suite for stages 1–3, by the
+Planner's count);
 this table claims nothing beyond them.
 
 Besides the shipped checks, the Checker wrote and committed its own suites under each

@@ -96,7 +96,8 @@ checkout, in a container with no outbound network, and it also runs checks the t
 asked for.
 
 From the submitted run (room started 2026-12-19 22:38 Taiwan time; 1 rejection and 15
-acceptances in the room log, plus two blocking findings ruled by the Planner):
+acceptances in the room log, plus one blocking finding ruled by the Planner and one
+fault found in the Checker's own tool):
 
 | Stage | What the Builder handed over | What the Checker found | Outcome |
 |---|---|---|---|
